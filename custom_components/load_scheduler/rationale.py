@@ -93,7 +93,7 @@ def explain(
         p.minutes for p in periods if p.source in (RunSource.SOLAR, RunSource.MIXED)
     )
     solar_excess_kwh = sum(s.excess_kwh for s in candidates)
-    costliest_selected = max((p.avg_cost for p in periods), default=None)
+    costliest_selected = max((p.avg_cost for p in periods if p.avg_cost is not None), default=None)
 
     return PlanRationale(
         mode=str(params.mode),

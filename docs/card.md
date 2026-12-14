@@ -9,38 +9,44 @@ the integration's `…_schedule` sensors when you omit `entities`.
 
 ## Compact card (`custom:load-scheduler-card`)
 
-It is intentionally tiny — one row per load:
+Each tile gives the load name the full width. **Target** and **Today**
+sit side by side, with a separate power button. A tank sensor adds its
+percentage beside the name and a thin gauge at the bottom. Informational
+loads show the next suggested start and a countdown. A plain switch shows
+its time on while running.
 
-```
-🟠 Water heater   now    1h      ☀   ›
-🟡 Dishwasher     in 5h  3h      ⚡  ›
-⚪ Floor (shower) in 2h  9h59    ☀  ›
-```
+The button reflects the observed relay and feedback. Orange means heating,
+pale yellow means powered but idle, green means on without a heating reading,
+and an unfilled circle means off. A dashed circle marks an unknown relay and
+cannot be switched. Routine idle text stays in the details. Overrides, active
+runs, pending commands and relay problems stay visible on the tile.
 
-- the **dot** reflects the load's actual state: **orange** = heating (the element
-  is drawing power), **light yellow** = powered but idle (on, element satisfied),
-  **grey** = off; the `feedback_entity` can be a numeric power sensor or a plain
-  on/off (binary_sensor), and if it goes unavailable the dot and the expanded
-  24h activity timeline both fall back to the controlled switch's state (heating
-  while on) instead of reading idle/off;
-- the time is **`now`** when the scheduled run is current, otherwise **`in 5h`** —
-  the relative countdown to the next run (handy for manually-started loads like a
-  dishwasher), or `idle` when nothing is scheduled;
-- duration is the total scheduled run time, rendered mixed (`2h45`);
-- the badge shows whether the run is **solar** (☀), **grid** (⚡) or mixed (☀⚡);
-- the **›** chevron marks the row as expandable.
+Tap the tile to open its shared detail panel. Tap the title for Home Assistant's
+more-info dialog, or the percentage or gauge for the tank sensor.
 
-Tap a row to expand its individual upcoming periods (with their clock times,
-price and source). Inside that expanded detail panel, clicking the **title**
-opens the more-info dialog of the load's controlled switch — or, for
-informational loads with no controlled entity, the schedule sensor itself.
+- **Why?** reveals the requested and observed relay states, what the planner
+  decided, the published buy price and the modeled effective price after
+  solar allocation. It also shows any optional price cap, daily minimum still
+  needed and temperature protection. An active protection rule or relay
+  mismatch remains visible with this section closed.
+- **Planned runs** highlights the current or next period. An end day appears
+  when a run crosses midnight. Tap a period for its grid, solar or mixed
+  source, average effective price and estimated cost at the configured draw.
+  An unknown rate or draw leaves the corresponding estimate unavailable.
+  A genuine zero or negative price is shown as such.
+- **Last 24h** summarizes recorder activity. Open the log for timestamps
+  down to seconds. A marker flags an observed relay-off interval of at most
+  60 seconds between two powered intervals. Thermostat cycling and missing
+  history do not count as relay stops. The log cannot detect a transition
+  that Home Assistant did not record.
+- **Boost** includes the duration on the button. The panel stays open while
+  inspecting an explanation, a period or history, and while adjusting a boost.
+  Once finished, the normal 60-second collapse timer resumes.
 
-Beside the period list (or below it on narrow cards) sits the load's **Boost**
-button, with its starting duration underneath it:
+### Boost controls
 
-- **⚡ Boost** (outlined) — tap to run the load now for that duration,
-  overriding both the price plan and the enable switch. The caption shows how
-  long that will be.
+- **Boost** runs the load for the duration shown on the button, overriding
+  the price plan and the enable switch.
 - While running, the card shows **⚡ Boosting · 2h15 left**, **Boost ends at
   19:45**, and three touch-sized buttons: **−1h**, **+1h**, and **Stop boost**.
   Each adjustment moves the existing end time by exactly one hour; it does not
@@ -62,16 +68,16 @@ load after that time.
 The duration comes from `boost_minutes` — per entity, falling back to the
 card-wide value, falling back to what the integration itself would pick (the
 load's target runtime, or 60 minutes when that is zero). Loads with nothing to
-control (informational) get no pill.
+control (informational) get no boost button.
 
-If an entity sets `tank_charge` (below), a thin progress bar appears under the
-tile's title:
+If an entity sets `tank_charge` (below), a thin progress bar appears at the
+bottom of the tile:
 
 - continuous red→green fill — saturated red when low, muted green when full;
 - a soft, faded leading edge, since the value is an estimate rather than a
   measurement;
 - a subtle shimmer while the load's schedule sensor reports `heating: true`;
-- the integer percentage, printed at the end of the bar.
+- the integer percentage, printed beside the load name.
 
 Clicking the bar opens the **`tank_charge`** sensor's more-info dialog (not the
 tile's own). The tooltip shows estimated showers left, plus a calibrating note
@@ -170,15 +176,24 @@ In a **Sections** dashboard both cards are resizable: they declare grid options
 (`getGridOptions`) so you can drag them narrower than the full section width and
 the height auto-fits. The compact card goes down to a quarter; the denser
 diagnostic card stops at half a section so its key/value columns stay readable.
-The layout is responsive — names ellipsise and columns stay aligned at small
-widths.
+The compact card adapts to the dashboard column width. Long names and
+units can wrap, and expanding a load keeps the panel below the whole grid.
 
 ## Run history
 
-The bespoke history view is a planned addition. In the meantime, Home
-Assistant's built-in **History graph** card over the
-`binary_sensor.<load>_running` entities gives a clean timeline of past runs —
-those binary sensors are recorded automatically.
+The activity log uses Home Assistant Recorder history for the controlled
+entity and its optional power or binary feedback. An unknown relay state
+stays unknown. Missing feedback on a powered relay counts as relay-on time
+without an inference about heating. The rolling history window can differ
+from **Today**, which starts at local midnight and may use a delivery sensor.
+
+For automations and custom templates, the schedule sensor now exposes
+`current_buy_price` for all loads and `current_effective_price` after
+higher-priority solar reservations. These rates are in currency units per
+kWh. Each period includes `source`, `avg_cost` and `est_cost`. Treat a null
+value as missing. A nonempty plan with any unpriced period has a null
+aggregate `est_cost`. The time-based estimate assumes the configured draw
+throughout each period, even when a thermostat might switch the element off.
 
 ## Notes
 

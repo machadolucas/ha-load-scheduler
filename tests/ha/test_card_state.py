@@ -207,7 +207,9 @@ async def test_schedule_sensor_rationale_attributes(hass: HomeAssistant) -> None
     # Whole quarters; the first is already a few seconds under way (the fixture
     # slots start at "now"), and only its remainder is still to come.
     assert 58 < attrs["scheduled_minutes"] <= 60
-    assert attrs["est_cost"] == 0  # no draw_kw configured
+    assert attrs["est_cost"] is None  # no draw_kw configured
+    assert attrs["periods"][0]["avg_cost"] == 0.1
+    assert attrs["periods"][0]["est_cost"] is None
     assert attrs["solar_enabled"] is False  # hub has no solar source
     assert attrs["boost_until"] is None
 

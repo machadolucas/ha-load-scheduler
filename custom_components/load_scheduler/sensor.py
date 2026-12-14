@@ -22,6 +22,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_BUY_PRICE_ENTITY, SUBENTRY_TYPE_LOAD
 from .coordinator import LoadSchedulerConfigEntry
+from .engine import effective_cost
 from .entity import LoadSchedulerEntity
 from .rationale import PlanRationale
 from .units import power_to_watts
@@ -77,7 +78,9 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
     # The bulky, slow-to-change attributes don't belong in the recorder: the
     # state (next-run timestamp) keeps its history, but the upcoming-periods
     # list and the static config summary would bloat every recorded row.
-    _unrecorded_attributes = frozenset({"periods", "config", "rationale"})
+    _unrecorded_attributes = frozenset(
+        {"periods", "config", "rationale", "current_buy_price", "current_effective_price"}
+    )
 
     def __init__(self, coordinator, subentry_id, subentry) -> None:
         super().__init__(coordinator, subentry_id, subentry, "schedule")
@@ -111,6 +114,16 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
         if self._static_attrs is None:
             self._static_attrs = self._serialize_static(plan)
         static = self._static_attrs
+        current_buy = self.coordinator.current_buy_price(now)
+        effective = current_buy
+        if current_buy is not None and plan.solar_prices:
+            slot = next((s for s in plan.solar_prices if s.start <= now < s.end), None)
+            # A changed tariff can arrive before its solar allocation refresh.
+            effective = (
+                effective_cost(slot, static["config"]["draw_kw"], True)
+                if slot is not None and slot.buy == current_buy
+                else None
+            )
         return {
             **self.coordinator.actuator.decision_attributes(self._subentry_id),
             "periods": static["periods"],
@@ -137,7 +150,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
             "remaining_minutes": round(plan.remaining_minutes, 1),
             "min_service_remaining": round(plan.min_service_remaining, 1),
             "scheduled_minutes": round(plan.scheduled_minutes, 1),
-            "est_cost": round(plan.est_cost, 4),
+            "est_cost": round(plan.est_cost, 4) if plan.est_cost is not None else None,
             "solar_enabled": plan.solar_enabled,
             "boost_until": (
                 dt_util.as_local(plan.boost_until).isoformat() if plan.boost_until else None
@@ -148,11 +161,8 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
             # the card can explain the rules without a second data source. Flat
             # and low-churn; excluded from the recorder via _unrecorded_attributes.
             "config": static["config"],
-            "current_buy_price": (
-                self.coordinator.current_buy_price(now)
-                if static["config"]["keep_on_price"] is not None
-                else None
-            ),
+            "current_buy_price": current_buy,
+            "current_effective_price": effective,
         }
 
     def _serialize_static(self, plan) -> dict:
@@ -164,7 +174,8 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
                     "start": dt_util.as_local(p.start).isoformat(),
                     "end": dt_util.as_local(p.end).isoformat(),
                     "source": str(p.source),
-                    "avg_cost": round(p.avg_cost, 5),
+                    "avg_cost": round(p.avg_cost, 5) if p.avg_cost is not None else None,
+                    "est_cost": p.estimated_cost(cfg.draw_kw),
                 }
                 for p in plan.periods
             ],
@@ -251,13 +262,13 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
         if not plan:
             return None
         bounds = [t for p in plan.periods for t in (p.start, p.end) if t > now]
-        if self.coordinator.load_config(self._subentry_id).keep_on_price is not None:
-            bounds.extend(
-                t
-                for slot in self.coordinator.keep_on_price_slots()
-                for t in (slot.start, slot.end)
-                if t > now
-            )
+        bounds.extend(
+            t
+            for slots in (self.coordinator.keep_on_price_slots(), plan.solar_prices)
+            for slot in slots
+            for t in (slot.start, slot.end)
+            if t > now
+        )
         return min(bounds) if bounds else None
 
     @callback
@@ -285,12 +296,8 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
         self._schedule_next_boundary()
         cfg = self.coordinator.load_config(self._subentry_id)
         watch = [e for e in (cfg.controlled_entity, cfg.feedback_entity) if e]
-        if cfg.keep_on_price is not None:
-            watch.append(self.coordinator.config_entry.data[CONF_BUY_PRICE_ENTITY])
-        if watch:
-            self._unsub_state = async_track_state_change_event(
-                self.hass, watch, self._state_changed
-            )
+        watch.append(self.coordinator.config_entry.data[CONF_BUY_PRICE_ENTITY])
+        self._unsub_state = async_track_state_change_event(self.hass, watch, self._state_changed)
 
     async def async_will_remove_from_hass(self) -> None:
         if self._unsub_boundary is not None:

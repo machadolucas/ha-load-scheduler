@@ -285,6 +285,36 @@ async def test_elapsed_surplus_is_not_reallocated_after_priority_claim(hass, fre
     assert plans["Low"].periods == []
     assert plans["Low"].rationale.cheapest_cost == pytest.approx(0.30)
 
+    registry = er.async_get(hass)
+    attributes = {
+        sub.title: hass.states.get(
+            registry.async_get_entity_id("sensor", DOMAIN, f"{sid}_schedule")
+        ).attributes
+        for sid, sub in entry.subentries.items()
+    }
+    assert attributes["High"]["current_buy_price"] == 0.30
+    assert attributes["High"]["current_effective_price"] == 0.01
+    assert attributes["Low"]["current_effective_price"] == 0.30
+
+
+async def test_boost_overlap_counts_each_minute_once(hass, freezer) -> None:
+    base = datetime(2026, 6, 17, 9, tzinfo=UTC)
+    freezer.move_to(base)
+    entry = await _setup_with_prices(
+        hass,
+        _tariff(base, 60),
+        _forecast(base, (0, 5.0), (60, 0.0)),
+        {"name": "Heater", "target_minutes": 15, "draw_kw": 3.0},
+    )
+    await entry.runtime_data.async_boost(next(iter(entry.subentries)), 5)
+    await hass.async_block_till_done()
+
+    attrs = _schedule(hass, entry)
+    (period,) = attrs["periods"]
+    assert attrs["scheduled_minutes"] == 15
+    assert period["avg_cost"] == pytest.approx((5 * 0.30 + 10 * 0.01) / 15, abs=1e-5)
+    assert period["est_cost"] == attrs["est_cost"] == 0.08
+
 
 async def test_hourly_price_does_not_spread_second_half_pv_into_first(hass, freezer) -> None:
     base = datetime(2026, 6, 17, 9, tzinfo=UTC)

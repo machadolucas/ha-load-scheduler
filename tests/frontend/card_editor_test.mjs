@@ -789,5 +789,191 @@ console.log("boost focus preservation");
   delete document.activeElement;
 }
 
+
+console.log("activity history details");
+{
+  const card = new (registry.get("load-scheduler-card"))();
+  const id = "sensor.a_schedule";
+  const relay = "switch.heater";
+  const feedback = "sensor.power";
+  const start = Date.UTC(2026, 11, 14, 14);
+  const oldNow = Date.now;
+  Date.now = () => start + 3600000;
+  try {
+    card.setConfig({ history_hours: 1 });
+    card._selected = id;
+    card._render = () => {};
+    const historyRows = points => points.map(([second, s]) => ({ lu: (start / 1000) + second, s }));
+    const response = {
+      [relay]: historyRows([
+        [60, "on"], [120, "off"], [124, "on"], [140, "unavailable"], [144, "on"],
+        [200, "off"], [260, "on"], [265, "off"], [326, "on"], [400, "off"],
+      ]),
+      [feedback]: historyRows([[0, "0.01"], [70, "0.1"], [146, "unavailable"], [330, "off"]]),
+    };
+    let query;
+    card._hass = {
+      locale: { language: "en-GB", time_format: "24" },
+      config: { time_zone: "UTC" },
+      states: {
+        [id]: { attributes: { periods: [], config: {
+          mode: "non_sequential", controlled_entity: relay, feedback_entity: feedback, feedback_idle_w: 50,
+        } } },
+        [feedback]: { state: "0.1", attributes: { unit_of_measurement: "kW" } },
+      },
+      callWS: async (message) => { query = message; return response; },
+    };
+    await card._loadHistory(id);
+    const history = card._historyData;
+    const collapsed = card._timelineHtml();
+    check(query.include_start_time_state && query.entity_ids.join(",") === `${relay},${feedback}`,
+      "history requests the recorded window baseline and both state sources");
+    check(history.totals.unknown === 64000 && history.totals.heating === 68000,
+      "before the first relay sample and while unavailable stays unknown, and kW feedback counts correctly");
+    check(history.totals.idle > 0 && history.totals.on > 0 && history.totals.off > 0,
+      "idle, on without feedback, and confirmed off have separate totals");
+    check(history.interruptions.size === 2 && Array.from(history.interruptions).map(i =>
+      (history.segments[i].end - history.segments[i].start) / 1000,
+    ).join(",") === "4,60", "only confirmed off spells up to one minute between powered periods count as brief stops");
+    check((collapsed.match(/class="seg stop-marker"/g) || []).length === 2 && collapsed.includes("2 brief relay stops"),
+      "short stops add visible markers without replacing the proportional rail");
+    check(collapsed.includes('aria-expanded="false"') && !collapsed.includes('class="history-log"'),
+      "interval log starts collapsed");
+    card._historyOpen = true;
+    const expanded = card._timelineHtml();
+    check(expanded.includes('aria-expanded="true"') && expanded.includes("Brief relay stop · 4s") &&
+      expanded.includes("Unknown · 4s") && expanded.includes(":04") && expanded.includes("Relay off · 1m 1s"),
+      "expanded history shows exact ranges, unknown intervals and the actual off durations");
+
+    card._hass.callWS = async () => ({});
+    await card._loadHistory(id);
+    check(card._historyData.noRecords && card._historyData.totals.off === 0 &&
+      card._timelineHtml().includes("No relay history recorded."), "an empty recorder result never invents an off interval");
+    card._hass.callWS = async () => { throw new Error("offline"); };
+    await card._loadHistory(id);
+    check(card._timelineHtml().includes("Activity history unavailable."), "history errors replace stale activity");
+  } finally {
+    Date.now = oldNow;
+  }
+}
+{
+  const card = new (registry.get("load-scheduler-card"))();
+  const a = "switch.one";
+  const b = "switch.two";
+  card.setConfig({});
+  card._render = () => {};
+  const pending = [];
+  card._hass = {
+    states: { [a]: { state: "on" }, [b]: { state: "off" } },
+    callWS: () => new Promise(resolve => pending.push(resolve)),
+  };
+  card._selected = a;
+  const earlyA = card._loadHistory(a);
+  card._selected = b;
+  const earlyB = card._loadHistory(b);
+  card._selected = a;
+  const latestA = card._loadHistory(a);
+  pending[0]({ [a]: [{ lu: 1, s: "on" }] });
+  await earlyA;
+  check(!card._historyData, "the first request cannot win after A–B–A reselection");
+  pending[2]({ [a]: [{ lu: 1, s: "off" }] });
+  await latestA;
+  pending[1]({ [b]: [{ lu: 1, s: "on" }] });
+  await earlyB;
+  check(card._historyData.id === a && card._historyData.totals.off > 0 && !card._historyData.totals.on,
+    "only the latest request for the current load publishes activity");
+}
+
+console.log("compact schedule layout and interaction");
+{
+  const card = new (registry.get("load-scheduler-card"))();
+  const id = "sensor.a_schedule";
+  const tank = "sensor.tank";
+  const h = deviceHass(90);
+  const oldNow = Date.now;
+  const oldTimeout = globalThis.setTimeout;
+  Date.now = () => Date.UTC(2026, 3, 5, 12);
+  const period = {
+    start:"2026-04-05T22:00:00Z", end:"2026-04-06T00:00:00Z",
+    source:"mixed", avg_cost:0, est_cost:0,
+  };
+  const common = {
+    ...h.states[id].attributes, decision_rule:"idle", observed_state:"off", requested_state:"off",
+    delivered_minutes:5, remaining_minutes:85, min_service_remaining:25, current_buy_price:0.31,
+    current_effective_price:0.24, solar_enabled:true, periods:[period], est_cost:0, scheduled_minutes:120,
+    config:{...h.states[id].attributes.config, cap:0.22, draw_kw:2, min_service_minutes:30},
+  };
+  h.locale = { language:"en-GB", time_zone:"server", time_format:"24" };
+  h.config = { currency:"EUR", time_zone:"UTC" };
+  h.states[tank] = {state:"61.6",attributes:{}};
+  card.isConnected = false;
+  card.setConfig({entities:[{entity:id,name:"Long & <safe> name",tank_charge:tank,boost_minutes:135}]});
+  const apply = attrs => { card.hass = withState(h,id,{state:period.start, attributes:{...common,...attrs}}); };
+  const action = (action,extra={}) => card._onClick({
+    target:{closest:sel => sel==="[data-action]" ? {dataset:{action,entity:id,...extra}} : null},
+    stopPropagation(){},
+  });
+  const html = () => card._root.innerHTML.split("</style>").pop();
+  card._loadHistory = () => {};
+  card._timelineHtml = () => "";
+  try {
+    apply({});
+    check(html().includes("Long &amp; &lt;safe&gt; name") && html().includes("62%") &&
+      html().includes("Target") && html().includes("Today") && !html().includes("Idle"),
+      "tile retains full escaped name, tank and both metrics, hides normal idle");
+    action("select");
+    check(html().includes("Boost 2h15") && html().includes("Relay off · Next in 10h") &&
+      !html().includes("Requested off"), "summary combines boost and duration, with ordinary relay facts folded");
+    check(html().includes("22:00") && html().includes("00:00") && html().includes('class="end-day">Mon</span>') &&
+      html().includes("Est. €0.00"), "cross-midnight end day follows HA time, with a genuine zero total");
+    action("why");
+    check(html().includes("Requested off") && html().includes("31 c/kWh") && html().includes("24 c/kWh") &&
+      html().includes("22 c/kWh") && html().includes("Above cap now") && html().includes("25m left"),
+      "Why separates current buy, solar-adjusted effective price, cap and remaining minimum");
+    const key = Date.parse(period.start)+"/"+Date.parse(period.end);
+    action("period",{period:key});
+    check(html().includes("Grid + solar") && html().includes("Average 0 c/kWh · Est. €0.00"),
+      "period disclosure shows energy source and free price");
+    apply({periods:[{...period,source:"grid",avg_cost:-0.02,est_cost:-0.08}]});
+    check(html().includes("Average -2 c/kWh · Est. €-0.08"), "new prices refresh an open period with unchanged times");
+    apply({periods:[{...period,avg_cost:null,est_cost:null}],est_cost:null});
+    check(html().includes("Average unavailable · Cost unavailable") && !html().includes("€0.00"),
+      "no fabricated prices for unknown costs");
+    action("why");
+    apply({decision_rule:"temperature",requested_state:"on",pending_command:"on"});
+    check(html().includes("Temperature protection") && html().includes("Requested on · Relay off · On command pending"),
+      "pending temperature protection is visible even with Why collapsed");
+    apply({decision_rule:"temperature",requested_state:"on",observed_state:"on",heating:false});
+    action("why");
+    check(html().includes("Powered, idle") && html().includes("takes priority over the price plan"),
+      "thermostat idle and a temperature override can coexist");
+    apply({periods:[]});
+    check(!card._periodOpen, "a removed plan cannot keep a stale disclosure open");
+    action("select");
+    check(!card._whyOpen && !card._selected, "closing resets detail state");
+    apply({config:{mode:"informational"}});
+    action("select");
+    check(html().includes("Suggested runs") && !html().includes("boost-control") && !html().includes('data-action="toggle"'),
+      "advisory loads have no power or boost action, even with a sibling button");
+
+    let expire;
+    globalThis.setTimeout = (fn, delay) => { if (delay === 60000) expire = fn; };
+    card.isConnected = true;
+    card._root.getRootNode = () => ({activeElement:null});
+    for (const [kind, extra] of [["why",{}],["period",{period:key}],["history",{}]]) {
+      action(kind,extra);
+      expire();
+      check(card._selected === id, kind+" inspection pauses auto-collapse");
+      action(kind,extra);
+    }
+    expire();
+    check(card._selected === null, "collapse resumes once all disclosures close");
+  } finally {
+    globalThis.setTimeout = oldTimeout;
+    Date.now = oldNow;
+    card.disconnectedCallback();
+  }
+}
+
 console.log(failures ? `\n${failures} failure(s)` : "\nall checks passed");
 process.exit(failures ? 1 : 0);

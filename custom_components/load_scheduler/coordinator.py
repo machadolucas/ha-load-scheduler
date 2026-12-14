@@ -201,7 +201,8 @@ class LoadPlan:
     boost_until: datetime | None = None  # active boost end (UTC), else None
     solar_enabled: bool = False  # competed for solar excess this tick
     scheduled_minutes: float = 0.0  # sum of the planned periods' minutes
-    est_cost: float = 0.0  # rough run cost (€) when the load's draw is known
+    est_cost: float | None = 0.0  # euros, when the whole plan can be priced
+    solar_prices: list[engine.Slot] = field(default_factory=list, repr=False)
     rationale: PlanRationale | None = None  # narration-ready decision facts
     # Only the current scheduled quarter can be finished on a later refresh.
     # This never survives a reload or comes from an override or failsafe.
@@ -1127,22 +1128,62 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         duration = timedelta(minutes=minutes)
         start = next(s for s in starts if s + duration > instant)
         end = start + timedelta(minutes=minutes)
-        return [Period(start, end, RunSource.GRID, 0.0)]
+        return [Period(start, end, RunSource.GRID, None)]
 
     @staticmethod
-    def _avg_buy(slots: list[engine.Slot], start: datetime, end: datetime) -> float:
-        """Minutes-weighted buy price over ``[start, end)`` (0 when uncovered).
+    def _boost_periods(
+        periods: list[Period],
+        start: datetime,
+        end: datetime,
+        base_slots: list[engine.Slot],
+        planned_slots: list[engine.Slot],
+        draw_kw: float | None,
+        solar: bool,
+    ) -> list[Period]:
+        """Price forced runtime at buy and any adjoining scheduled runtime as planned."""
+        periods = engine.merge_periods([*periods, Period(start, end, RunSource.GRID, None)])
+        boosted = next(p for p in periods if p.start <= start < p.end)
+        weighted, covered = engine._interval_cost(
+            base_slots, [s.buy for s in base_slots], start, end
+        )
+        scheduled = [(a, b) for a, b in ((boosted.start, start), (end, boosted.end)) if a < b]
+        if scheduled:
+            costs = [engine.effective_cost(s, draw_kw, solar) for s in planned_slots]
+            for a, b in scheduled:
+                amount, minutes = engine._interval_cost(planned_slots, costs, a, b)
+                weighted += amount
+                covered += minutes
+        # A partial quote cannot price the entire merged period.
+        if covered and abs(covered - boosted.minutes) <= engine._EPS:
+            boosted.avg_cost = weighted / covered
+        return periods
 
-        A boost runs at grid price whatever the plan thought; costing it at 0
-        made the schedule's est_cost understate exactly the runs the user forced.
-        """
-        total = weighted = 0.0
-        for s in slots:
-            overlap = (min(s.end, end) - max(s.start, start)).total_seconds()
-            if overlap > 0:
-                total += overlap
-                weighted += overlap * s.buy
-        return weighted / total if total else 0.0
+    @staticmethod
+    def _display_solar_prices(
+        base_slots: list[engine.Slot],
+        quarters: list[engine.Slot],
+        residual: list[solar_source.SolarPeriod],
+        cfg: LoadConfig,
+        now: datetime,
+    ) -> list[engine.Slot]:
+        """Price the current tariff when a load’s scheduling window excludes it."""
+        # At most the current tariff and the ones the next normal refresh
+        # may not have reached yet. Keep their true ends for solar averaging.
+        until = now + timedelta(minutes=UPDATE_INTERVAL_MINUTES)
+        nearby = [s for s in base_slots if now < s.end and s.start <= until]
+        if not nearby:
+            return []
+        end = nearby[-1].end
+        params = engine.LoadParams(
+            cfg.mode,
+            0.0,
+            (now, end),
+            min_off_minutes=cfg.min_off_minutes,
+            min_run_minutes=cfg.min_run_minutes,
+            draw_kw=cfg.draw_kw,
+            solar_enabled=True,
+        )
+        return solar_source.slots_for_plan(nearby, quarters, residual, params)
 
     @staticmethod
     def _consume_excess(
@@ -1242,6 +1283,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 solar_enabled=solar,
             )
             periods: list[Period] = []
+            slots = base_slots
             rat: PlanRationale | None = None
             if not rt.enabled:
                 rat = rationale.state_only(cfg.mode, rationale.SKIP_DISABLED, solar_enabled=solar)
@@ -1326,13 +1368,9 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 )
             # A manual boost overrides both the price plan and the enable switch.
             if rt.boost_until and now_utc < rt.boost_until:
-                boost = Period(
-                    now_utc,
-                    rt.boost_until,
-                    RunSource.GRID,
-                    self._avg_buy(base_slots, now_utc, rt.boost_until),
+                periods = self._boost_periods(
+                    periods, now_utc, rt.boost_until, base_slots, slots, cfg.draw_kw, solar
                 )
-                periods = engine.merge_periods([*periods, boost])
                 plan.error = None
                 plan.boost_until = rt.boost_until
                 if rat is not None:
@@ -1340,12 +1378,27 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             # Claim solar only once the boost is folded in: a boosted run through
             # a solar slot uses that excess too, and deducting before the merge
             # let a lower-priority load plan on the same forecast surplus.
-            if solar and residual and periods:
-                self._consume_excess(residual, periods, cfg.draw_kw)
+            if solar and residual:
+                # Read the same surplus left by higher-priority loads as the
+                # planner did, before this load consumes its own reservation.
+                plan.solar_prices = (
+                    slots
+                    if slots is not base_slots and any(s.start <= now_utc < s.end for s in slots)
+                    else self._display_solar_prices(base_slots, quarters, residual, cfg, now_utc)
+                )
+                if periods:
+                    self._consume_excess(residual, periods, cfg.draw_kw)
             plan.periods = periods
             plan.scheduled_minutes = sum(p.minutes for p in periods)
-            if cfg.draw_kw:
-                plan.est_cost = sum(p.minutes / 60.0 * cfg.draw_kw * p.avg_cost for p in periods)
+            total = 0.0
+            for period in periods:
+                amount = period.estimated_cost(cfg.draw_kw)
+                if amount is None:
+                    plan.est_cost = None
+                    break
+                total += amount
+            else:
+                plan.est_cost = total
             plan.rationale = rat
             self._update_unowned_run_issue(subentry_id, cfg, plan, now_utc)
             plans[subentry_id] = plan

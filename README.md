@@ -92,7 +92,9 @@ exposes simple knobs.
   "delivered today" sensor give it signals to learn from.
 - **Bundled dashboard cards** show the plan, the decision behind the relay
   request, its expiry when known, and any command awaiting confirmation.
-  They distinguish a missing relay from a confirmed stop.
+  The [compact card](docs/card.md) shows full-width names, a price and
+  source breakdown per run, and an expandable activity log. It flags brief
+  relay stops and separates heating, powered idle and missing readings.
 - **Backs up with Home Assistant** — all config + state lives in the config
   entry and `.storage/`.
 

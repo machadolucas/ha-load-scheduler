@@ -2,12 +2,12 @@
  * Load Scheduler cards — two dependency-free Lovelace cards in one bundle.
  *
  * 1. `custom:load-scheduler-card` — a responsive grid of load "tiles": each tile
- *    shows a status dot (with on/idle/off label), the load name, and either its
+ *    shows a full-width name and either its
  *    target + time-run-today and an on/off button (actionable loads) or just the
  *    next run + countdown (informational loads, e.g. a dishwasher). Tapping a
  *    tile opens one shared full-width schedule panel below the grid. Any
  *    non-scheduler entity (a plain switch/light/input_boolean) gets a basic tile
- *    instead — name, on/off dot + toggle, and how long it's been on — so this
+ *    instead — name, status toggle, and how long it's been on — so this
  *    card can replace a regular entities/glance card too.
  *
  * 2. `custom:load-scheduler-diagnostic-card` — a denser, always-expanded panel
@@ -81,8 +81,9 @@ function fmtDuration(minutes) {
 
 function fmtRelative(iso) {
   if (!iso) return "idle";
-  const secs = (new Date(iso) - new Date()) / 1000;
-  if (secs < 60) return "now";
+  const secs = (new Date(iso) - Date.now()) / 1000;
+  if (secs <= 0) return "now";
+  if (secs < 60) return "in under a minute";
   // Round once at the display granularity, then split — rounding the
   // remainder separately can produce "19h60" or "2d24h".
   const mins = Math.round(secs / 60);
@@ -387,7 +388,7 @@ class BoostControls {
     }
   }
 
-  html(entity, a, configured, effective) {
+  html(entity, a, configured, effective, inline = false) {
     this.visible.add(entity);
     const s = this.state(entity);
     const until = this.projected(s);
@@ -415,8 +416,10 @@ class BoostControls {
           ${button("stop", stopping ? "Stopping…" : "Stop boost", "Stop boost", blocked)}
         </div>`;
     } else {
-      content = button("start", pending ? "Starting…" : `${BOLT_SVG}Boost`, "Start boost", this.offline || pending, configured || "") +
-        `<div class="boost-caption">${fmtDuration(effective)}</div>`;
+      const duration = fmtDuration(effective);
+      const label = inline ? `${BOLT_SVG}Boost ${duration}` : `${BOLT_SVG}Boost`;
+      content = button("start", pending ? "Starting…" : label, `Start boost for ${duration}`, this.offline || pending, configured || "") +
+        (inline ? "" : `<div class="boost-caption">${duration}</div>`);
     }
     return `<div class="boost-control${left > 0 ? " boost-running" : ""}" data-boost-entity="${esc(entity)}"
       role="group" aria-label="${esc(`Boost controls for ${name}`)}" tabindex="-1">
@@ -556,67 +559,239 @@ function registerCard(card) {
  * Card 1: the compact "next run" card
  * ------------------------------------------------------------------ */
 
+const HISTORY_CSS = `
+  .history-block { border-top: 1px solid var(--divider-color, #8884); margin-top: 6px; padding-top: 6px; }
+  .history-toggle { display: flex; width: 100%; gap: 5px 8px; align-items: baseline; justify-content: space-between;
+          min-height: 23px; padding: 2px 0; border: 0; border-radius: 6px; background: transparent; color: var(--primary-text-color);
+          font: inherit; font-size: 1em; text-align: left; cursor: pointer; }
+  .history-toggle > span:first-child { white-space: nowrap; font-weight: 600; }
+  .history-toggle:hover { color: var(--primary-color); }
+  .history-toggle:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 3px; }
+  .history-summary { text-align: right; line-height: 1.35; }
+  .history-summary svg { width: 14px; height: 14px; vertical-align: middle; fill: none; stroke: currentColor;
+          stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .history-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+  .history-dot, .tipdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px;
+          vertical-align: middle; background: var(--disabled-text-color, #888); }
+  .tlwrap { position: relative; margin-top: 4px; }
+  .tl { display: flex; position: relative; height: 10px; border-radius: 5px; overflow: hidden;
+          background: var(--divider-color, #8884); }
+  .tl .seg { display: block; min-width: 0; cursor: pointer; }
+  .history-dot.heating, .tipdot.heating, .tl .seg.heating { background: #ff9800; }
+  .history-dot.idle, .tipdot.idle, .tl .seg.idle { background: #ffe082; }
+  .history-dot.on, .tipdot.on, .tl .seg.on { background: var(--success-color, #4caf50); }
+  .tipdot.unknown, .tl .seg.unknown { background: repeating-linear-gradient(135deg, transparent 0 3px,
+          var(--disabled-text-color, #888) 3px 4px); }
+  /* A marker identifies a real brief stop without changing the proportional rail. */
+  .tl .stop-marker { position: absolute; inset-block: 0; width: 12px; transform: translateX(-50%); }
+  .tl .stop-marker::after { content: ""; position: absolute; inset-block: 0; left: 5px; width: 2px;
+          background: var(--primary-text-color); box-shadow: 0 0 0 1px var(--card-background-color, white); }
+  .tlcap { display: grid; grid-template-columns: 12.5% 25% 25% 25% 12.5%; text-align: center;
+          font-size: max(11px,.9em); color: var(--secondary-text-color); margin-top: 3px; }
+  .tlcap span:first-child { text-align: left; white-space: nowrap; }
+  .tlcap span:last-child { text-align: right; }
+  .tltip { position: absolute; z-index: 3; bottom: calc(100% + 4px); transform: translateX(-50%);
+          box-sizing: border-box; max-width: 100%; width: max-content; pointer-events: none;
+          background: var(--card-background-color, #333); color: var(--primary-text-color);
+          border: 1px solid var(--divider-color, #8886); border-radius: 6px; padding: 3px 8px;
+          font-size: max(11px,.94em); line-height: 1.35; box-shadow: 0 2px 8px #0004; }
+  .tltip[hidden] { display: none; }
+  .tltip .tipst { display: block; font-weight: 600; }
+  .tlload { font-size: 1em; color: var(--secondary-text-color); }
+  .history-log { list-style: none; padding: 0; margin: 6px 0 0; max-height: 16em; overflow-y: auto;
+          border-top: 1px solid var(--divider-color, #8884); font-size: 1em; }
+  .history-event { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 8px; padding: 4px 0; }
+  .history-event span:last-child { color: var(--secondary-text-color); }
+  .history-stop, .history-stop span:last-child { color: var(--warning-color, #e88513); }
+`;
+
+// Respect the HA profile on phones/tablets whose OS clock or timezone differs.
+// A long history can contain many transitions. Reuse its formatters.
+const clockFormats = new Map();
+function cardFormat(hass, date, style) {
+  const local = hass?.locale || {};
+  const timeZone = local.time_zone === "server" ? hass?.config?.time_zone : undefined;
+  const language = local.language || hass?.language;
+  const key = [style, language, local.time_format, timeZone].join("|");
+  let fmt = clockFormats.get(key);
+  if (!fmt) {
+    const hourCycle = { "24": "h23", "am_pm": "h12", "12": "h12" }[local.time_format];
+    const options = style === "day" ? { weekday:"short" } :
+      style === "date" ? { year:"numeric", month:"numeric", day:"numeric" } :
+      { hour:"2-digit", minute:"2-digit", second:style === "seconds" ? "2-digit" : undefined, hourCycle };
+    try {
+      fmt = new Intl.DateTimeFormat(local.time_format === "system" ? undefined : language, { ...options, timeZone });
+    } catch {
+      fmt = new Intl.DateTimeFormat(undefined, options);
+    }
+    clockFormats.set(key, fmt);
+  }
+  return fmt.format(date);
+}
+
+function cardClock(hass, date, seconds = false) {
+  return cardFormat(hass, date, seconds ? "seconds" : "clock");
+}
+
+function loadRate(sym, value) {
+  if (!Number.isFinite(value)) return "unavailable";
+  return sym === "€" ? `${Number((100 * value).toFixed(3))} c/kWh` : priceText(sym, value);
+}
+
+function relayWarning(a) {
+  const relay = observedRelay(a);
+  const mismatch = ["on","off"].includes(a.requested_state) && a.requested_state !== relay;
+  return relay === "unknown" || mismatch || !!a.pending_command || a.decision_rule === "relay_conflict";
+}
+
+function tileStatus(a) {
+  const relay = observedRelay(a);
+  const rule = a.decision_rule;
+  const label = rule === "idle" || rule === "informational" ? "" : decisionLabel(a);
+  const warn = relayWarning(a);
+  const issue = relay === "unknown" ? "Relay unknown" : a.pending_command ? "Command pending" :
+    warn && rule !== "relay_conflict" ? "Relay mismatch" : "";
+  const boostLeft = (Date.parse(a.boost_until) - Date.now()) / 60000;
+  const countdown = rule === "boost" && boostLeft > 0 && !warn ? `${fmtDuration(Math.ceil(boostLeft))} left` : "";
+  const summary = [label, issue, countdown].filter(Boolean).join(" · ");
+  return summary ? `<div class="flag${warn ? " warning" : ""}">${esc(summary)}</div>` : "";
+}
+
+function priceReason(a, sym) {
+  const c = a.config || {};
+  const lines = [];
+  if (Number.isFinite(a.current_buy_price) || Number.isFinite(c.cap) || Number.isFinite(c.keep_on_price)) {
+    const same = Number.isFinite(a.current_buy_price) && a.current_buy_price === a.current_effective_price;
+    const rates = [`${same ? "Buy and effective now" : "Buy now"} ${loadRate(sym, a.current_buy_price)}`];
+    if (a.solar_enabled && (!Number.isFinite(a.current_effective_price) || a.current_effective_price !== a.current_buy_price)) {
+      rates.push(`Effective now ${loadRate(sym, a.current_effective_price)}`);
+    }
+    if (Number.isFinite(c.cap)) {
+      rates.push(`Optional cap ${loadRate(sym, c.cap)}`);
+      const over = Number.isFinite(a.current_effective_price) && a.current_effective_price > c.cap + 1e-6;
+      if (over) rates.push("Above cap now");
+    }
+    if (Number.isFinite(c.keep_on_price)) rates.push(`Keep on at ≤ ${loadRate(sym, c.keep_on_price)}`);
+    lines.push(rates.join(" · "));
+  }
+  if (c.min_service_minutes > 0) {
+    const remaining = Number.isFinite(a.min_service_remaining) ? `${fmtDuration(a.min_service_remaining)} left` : "progress unknown";
+    lines.push(`Daily minimum ${fmtDuration(c.min_service_minutes)} · ${remaining}.` +
+      (Number.isFinite(c.cap) ? " The minimum can run above the cap." : ""));
+  }
+  if (a.decision_rule === "temperature") {
+    lines.push("Temperature protection is active and takes priority over the price plan.");
+  } else if (c.temp_entity && Number.isFinite(c.temp_min)) {
+    lines.push(`Temperature protection can request heat below ${c.temp_min}°.`);
+  }
+  if (a.delivery_provisional || a.delivery_source === "unavailable") {
+    lines.push(a.delivery_source === "unavailable" ? "Today's runtime is unavailable." : "Today's runtime is provisional.");
+  }
+  return lines.map(line => `<div>${line}</div>`).join("");
+}
+
+// A requested state is never evidence of a relay response or of heating.
+function currentSummary(a, upcoming, advisory) {
+  const next = upcoming.find(p => Date.parse(p.start) > Date.now());
+  const current = upcoming.find(p => Date.parse(p.start) <= Date.now());
+  if (advisory) return current ? "Suggested window now" :
+    next ? `Suggested start ${fmtRelative(next.start)}` : "Advisory only";
+  const label = decisionLabel(a);
+  if (relayWarning(a)) {
+    return `<span class="warning">${esc([label, decisionFacts(a)].filter(Boolean).join(" · ") || "Relay unknown")}</span>`;
+  }
+  const state = { heating:"Heating", idle:"Powered, idle", on:"Relay on", off:"Relay off" }[dotClass(a)] || "Relay unknown";
+  let detail = label;
+  if (!label || a.decision_rule === "idle") {
+    detail = next ? `Next ${fmtRelative(next.start)}` :
+      a.rationale?.skip_reason === "all_above_cap" && a.rationale.cap != null && !a.rationale.cap_qualifying_count ? "Above price cap" :
+      a.rationale?.skip_reason === "already_satisfied" && a.target_minutes > 0 &&
+      a.delivery_source !== "unavailable" && a.remaining_minutes === 0 ?
+        (a.delivery_provisional ? "Target met (provisional)" : "Target met") : "";
+  }
+  return esc([state, detail].filter(Boolean).join(" · "));
+}
+
+function periodDetails(p, cfg, sym) {
+  const minutes = (Date.parse(p.end) - Date.parse(p.start)) / 60000;
+  // Older sensors supply only the average. Never overwrite an explicit null.
+  const cost = p.est_cost === undefined && cfg.draw_kw > 0 && Number.isFinite(p.avg_cost)
+    ? cfg.draw_kw * minutes / 60 * p.avg_cost : p.est_cost;
+  const sources = { grid:"Grid", solar:"Solar", mixed:"Grid + solar" };
+  const source = Object.hasOwn(sources, p.source) ? sources[p.source] : null;
+  const estimate = Number.isFinite(cost) ? `Est. ${sym}${cost.toFixed(2)}` : "Cost unavailable";
+  return `<div class="breakdown"><strong>${esc(source || "Source unknown")}</strong> · Average ${loadRate(sym, p.avg_cost)} · ${estimate}</div>`;
+}
+
 const CARD_CSS = `
   .title { font-weight: 600; font-size: 0.92em; padding: 0 2px 7px; }
   .hint { color: var(--secondary-text-color); padding: 4px 2px; font-size: 0.82em; }
-  /* No outer padding (the container is transparent); align-items: stretch so all
-     tiles in a row share the row's height and look uniform. */
-  .grid { display: grid; gap: 8px; padding: 0; align-items: stretch;
-          grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); }
-  /* Each tile is a real <ha-card>, so it inherits the active theme's card
-     background / border / radius / backdrop-filter. We add only the click
-     affordance, inner padding, and a primary border when hovered/selected. */
-  .tile { cursor: pointer; }
-  .tile:hover { --ha-card-border-color: var(--primary-color); }
-  .tile.selected { --ha-card-border-color: var(--primary-color);
-          box-shadow: 0 0 0 1px var(--primary-color); }
-  .tile.missing { color: var(--error-color); cursor: default; }
-  .tile .ti { padding: 5px 9px 7px; }
-  .tile.missing .ti { font-size: 0.78em; }
-  /* Status row: name (+ toggle). */
-  .tile .top { display: flex; align-items: center; gap: 8px; }
-  .tile .name { flex: 1 1 auto; min-width: 0; font-weight: 600; font-size: 0.9em;
-          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  /* Round, finger-sized on/off button (touch target ~36px). The button doubles
-     as the status indicator: its fill is the status colour (heating/idle/on),
-     transparent when off — so there's no separate dot. */
-  .toggle { flex: 0 0 auto; cursor: pointer; user-select: none; width: 36px; height: 36px;
-          border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
-          border: 1.5px solid var(--divider-color, rgba(127,127,127,0.5));
-          background: transparent; color: var(--secondary-text-color);
-          transition: background 0.15s, border-color 0.15s, transform 0.1s; }
-  .toggle svg { width: 18px; height: 18px; }
-  .toggle.heating { background: #ff9800; border-color: #ff9800; color: #fff;
-          animation: ls-glow 1.5s ease-in-out infinite; }
-  .toggle.idle { background: #ffe082; border-color: #ffe082; color: #333; }
-  .toggle.on { background: var(--success-color, #4caf50);
-          border-color: var(--success-color, #4caf50); color: #fff; }
-  .toggle:not(.unknown):hover { border-color: var(--primary-color); }
-  .toggle:not(.unknown):active { transform: scale(0.92); }
-  .toggle.unknown { cursor: default; border-style: dashed; }
-  .tile .line { display: flex; justify-content: space-between; gap: 8px; font-size: 0.76em;
-          line-height: 1.32; min-width: 0; }
-  .tile .line .lk { color: var(--secondary-text-color); }
-  .tile .line .lv { font-variant-numeric: tabular-nums; white-space: nowrap; min-width: 0; }
-  .tile .line .lv.wrap { white-space: normal; overflow-wrap: anywhere; text-align: right; }
-  .tile .muted { color: var(--secondary-text-color); }
-  /* Optional tank-charge bar, sits between the name/toggle row and the body.
-     Thin (~5px) and rounded; the fill's colour is set inline via --tank-color
-     (JS computes a red→green gradient, saturated when near-empty). The fill's
-     leading edge fades out over ~12px because the charge is only an estimate. */
-  .tank { display: flex; align-items: center; gap: 6px; margin: 4px 0 2px; min-width: 0; }
-  .tank .bar { position: relative; flex: 1 1 auto; min-width: 0; height: 5px; border-radius: 2.5px;
-          background: color-mix(in srgb, var(--secondary-text-color) 18%, transparent);
-          overflow: hidden; }
-  .tank .fill { position: relative; height: 100%; border-radius: 2.5px;
-          background: linear-gradient(90deg, var(--tank-color) calc(100% - 12px), transparent 100%); }
+  :host { display:block; }
+  .grid { display:grid; gap:8px; grid-template-columns:repeat(auto-fill, minmax(min(100%, 138px), 1fr)); }
+  .tile, .detail { position:relative; min-width:0; container-type:inline-size; font-variant-numeric:tabular-nums; }
+  .tile:not(.missing):hover, .tile.selected { --ha-card-border-color:var(--primary-color); }
+  .tile.selected { box-shadow:0 0 0 1px var(--primary-color); }
+  .tile.missing { color:var(--error-color); padding:8px; font-size:.85em; overflow-wrap:anywhere; }
+  button { font:inherit; appearance:none; padding:0; margin:0; background:none; color:inherit;
+    border:0; text-align:inherit; cursor:pointer; touch-action:manipulation; }
+  button:focus-visible { outline:2px solid var(--primary-color); outline-offset:1px; }
+  .ti { display:grid; grid-template-columns:minmax(0,1fr) 39px; gap:1px 6px; align-items:center;
+    padding:5px 9px 8px; min-height:57px; align-content:start; }
+  .top { grid-column:1/-1; display:flex; align-items:baseline; gap:3px; min-width:0; }
+  .open { flex:1; min-width:0; line-height:17px; font-weight:600; font-size:max(13px,.9em);
+    overflow-wrap:anywhere; }
+  /* A single native button covers the tile. Power and tank are independent
+     siblings above that hit area, never nested inside another control. */
+  .open::after { content:""; position:absolute; inset:0; border-radius:var(--ha-card-border-radius,12px); }
+  .open:focus-visible { outline-offset:0; }
+  .values { display:flex; align-items:flex-start; flex-wrap:wrap; gap:2px 6px; min-width:0; }
+  .metric { flex:1 0 auto; display:grid; gap:1px; max-width:100%; overflow-wrap:anywhere; }
+  .lk, .pct, .flag, .muted { font-size:max(11px,.76em); line-height:1.28; color:var(--secondary-text-color); }
+  .lv { font-weight:500; line-height:1.3; font-size:max(12px,.9em); }
+  .next { grid-column:1/-1; display:flex; justify-content:space-between; gap:4px; padding-top:3px; }
+  .when { text-align:right; display:grid; overflow-wrap:anywhere; }
+  .next .lv { font-size:max(12px,.82em); }
+  .flag { grid-column:1/-1; color:var(--primary-color); overflow-wrap:anywhere; }
+  .warning { color:var(--warning-color,#ec9400); font-weight:600; }
+  .toggle { position:relative; grid-column:2; grid-row:2; display:grid; place-items:center;
+    justify-self:center; width:39px; height:39px; box-sizing:border-box; border-radius:50%;
+    border:1.5px solid var(--divider-color,rgba(127,127,127,.45)); color:var(--secondary-text-color);
+    transition:background .15s, border-color .15s; }
+  .toggle::before { content:""; position:absolute; inset:-4px; border-radius:50%; }
+  .toggle svg { width:18px; height:18px; }
+  .toggle.heating { background:#ff9800; border-color:#ff9800; color:white; animation:ls-glow 1.5s ease-in-out infinite; }
+  .toggle.idle { background:#ffe082; border-color:#ffe082; color:#333; }
+  .toggle.on { background:var(--success-color,#4caf50); border-color:var(--success-color,#4caf50); color:white; }
+  .toggle:enabled:hover { border-color:var(--primary-color); }
+  .toggle.unknown { cursor:default; border-style:dashed; }
+  .tank .pct { display:block; }
+  .tank .bar { position:absolute; left:14px; right:14px; bottom:3px; height:3px;
+    background:color-mix(in srgb,var(--secondary-text-color) 18%,transparent);
+    border-radius:3px; overflow:hidden; }
+  .tank .fill { position:relative; height:100%; border-radius:inherit;
+    background:linear-gradient(90deg,var(--tank-color) calc(100% - 12px),transparent); }
+  @container (max-width:155px) {
+    .ti { padding-inline:6px; }
+    .values { gap:2px 4px; }
+    .lv { font-size:12px; }
+    .open { font-size:13px; }
+  }
+  @container (max-width:141px) {
+    .open { font-size:12px; letter-spacing:-.08px; }
+  }
+  @container (max-width:133px) {
+    .ti { grid-template-columns:minmax(0,1fr) 39px; }
+    .values { display:grid; }
+    .metric { display:flex; flex-wrap:wrap; justify-content:space-between; }
+  }
+  .tank { z-index:1; }
+  .tank:focus-visible .bar { outline:2px solid var(--primary-color); }
+
   /* Discreet slow shimmer while the tank is actively charging. */
   .tank .fill.charging::after { content: ""; position: absolute; inset: 0;
           background: repeating-linear-gradient(90deg, transparent 0, transparent 12px,
             rgba(255,255,255,0.12) 12px, rgba(255,255,255,0.12) 24px);
           background-size: 24px 100%; animation: ls-tank-shimmer 3s linear infinite; }
-  .tank .pct { flex: 0 0 auto; font-size: 0.68em; font-variant-numeric: tabular-nums;
-          color: var(--secondary-text-color); }
   @keyframes ls-tank-shimmer {
     0% { background-position: 0 0; }
     100% { background-position: 24px 0; }
@@ -624,53 +799,76 @@ const CARD_CSS = `
   @media (prefers-reduced-motion: reduce) {
     .tank .fill.charging::after { animation: none; }
   }
-  /* The expanded schedule is its own <ha-card> too. */
-  .detail { display: block; margin: 8px 0 0; font-variant-numeric: tabular-nums; }
-  .detail .detail-body { padding: 6px 10px; }
-  .detail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
-          margin-bottom: 3px; }
-  .detail-name { font-weight: 600; font-size: 0.85em; cursor: pointer; }
-  .detail-name:hover { text-decoration: underline; }
-  .detail .close { cursor: pointer; color: var(--secondary-text-color); padding: 2px 6px;
-          font-size: 1em; user-select: none; }
-  .detail .prow { font-size: 0.78em; line-height: 1.5; }
-  .detail .prow.tot { color: var(--secondary-text-color); margin-top: 3px; }
-  .detail .prow.muted { color: var(--secondary-text-color); }
-  /* Wrap according to card width: dashboard columns can be much narrower than
-     the viewport. The boost controls keep their touch targets when wrapped. */
-  .detail-cols { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 10px; }
-  /* The floor stops the schedule rows being squeezed into two lines each; once
-     the control no longer fits beside them it wraps to its own row instead. */
-  .detail-main { flex: 1 1 55%; min-width: min(100%, 210px); }
-  .detail-side { flex: 0 0 auto; margin-left: auto; display: flex; flex-direction: column;
-          align-items: flex-start; gap: 2px; max-width: 100%; }
-  /* 24h activity timeline (history-graph style), colours matching the statuses. */
-  .tlwrap { margin-top: 7px; position: relative; }
-  .tl { display: flex; height: 14px; border-radius: 7px; overflow: hidden;
-          background: var(--divider-color, rgba(127,127,127,0.25)); cursor: pointer; }
-  .tl .seg { display: block; min-width: 0; }
-  .tltip { position: absolute; bottom: 22px; transform: translateX(-50%);
-          background: var(--secondary-background-color, #333);
-          color: var(--primary-text-color); border-radius: 6px; padding: 3px 8px;
-          font-size: 0.72em; line-height: 1.35; white-space: nowrap; pointer-events: none;
-          border: 1px solid var(--divider-color, rgba(127,127,127,0.4));
-          box-shadow: 0 2px 8px rgba(0,0,0,0.3); z-index: 3; }
-  .tltip[hidden] { display: none; }
-  .tltip .tipst { display: block; font-weight: 600; text-transform: capitalize; }
-  .tltip .tipdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-          margin-right: 5px; vertical-align: middle; background: var(--disabled-text-color); }
-  .tltip .tipdot.heating { background: #ff9800; }
-  .tltip .tipdot.idle { background: #ffe082; }
-  .tltip .tipdot.on { background: var(--success-color, #4caf50); }
-  .tl .seg.heating { background: #ff9800; }
-  .tl .seg.idle { background: #ffe082; }
-  .tl .seg.on { background: var(--success-color, #4caf50); }
-  .tl .seg.off { background: transparent; }
-  .tl .seg.unknown { background: repeating-linear-gradient(135deg, transparent 0 3px,
-          var(--disabled-text-color, #888) 3px 4px); }
-  .tlcap { display: flex; justify-content: space-between; font-size: 0.66em;
-          color: var(--secondary-text-color); margin-top: 2px; }
-  .tlload { font-size: 0.78em; color: var(--secondary-text-color); margin-top: 7px; }
+  .detail { display:block; margin-top:8px; }
+  .detail-body { padding:7px 13px; font-size:max(12px,.86em); }
+  .detail-head { display:grid; grid-template-columns:minmax(0,1fr) auto 44px;
+    column-gap:6px; align-items:center; margin-right:-9px; }
+  .detail-name { display:flex; align-items:center; gap:6px; font-size:1.2em; font-weight:600;
+    line-height:1.3; min-height:24px; overflow-wrap:anywhere; }
+  .info { color:var(--secondary-text-color); font-size:.95em; }
+  .detail-name:hover, .inspect:hover { color:var(--primary-color); }
+  .close { display:grid; place-items:center; height:44px; width:44px; font-size:21px; color:var(--secondary-text-color); }
+  .state { display:flex; align-items:center; flex-wrap:wrap; gap:0 6px; color:var(--secondary-text-color); line-height:1.4; }
+  .inspect { color:var(--primary-color); font-weight:500; min-height:24px; }
+  .inspect::after { content:""; display:inline-block; width:6px; height:6px; border:solid currentColor;
+    border-width:0 1.5px 1.5px 0; transform:translateY(-2px) rotate(45deg); margin-left:6px; }
+  .inspect[aria-expanded=true]::after { transform:translateY(1px) rotate(225deg); }
+  .detail .boost-button, .detail .boost-status { font-size:1.06em; }
+  .detail .boost-caption, .detail .boost-error { font-size:1em; }
+  .detail-side { min-width:0; }
+  .detail-side:has(.boost-running, .boost-error) { grid-row:2; grid-column:1/-1; margin:4px 9px 5px 0; }
+  .detail-side .boost-running { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:0 6px; align-items:center; }
+  .detail-side .boost-actions { grid-column:2; grid-row:1 / 3; margin-top:0; gap:5px; }
+  .detail-side .boost-progress, .detail-side .boost-error { grid-column:1/-1; }
+  .detail-side:has(.boost-running, .boost-error) + .close, .identity + .close { grid-column:3; grid-row:1; }
+  .reason, .breakdown { border-radius:8px; background:color-mix(in srgb,var(--primary-text-color) 5%,transparent);
+    padding:7px 9px; line-height:1.45; color:var(--secondary-text-color); overflow-wrap:anywhere; }
+  .reason { margin:5px 0 7px; }
+  .reason strong, .breakdown strong { color:var(--primary-text-color); font-weight:500; }
+  .reason div + div { margin-top:3px; }
+  .plan { border-top:1px solid var(--divider-color,#8884); margin-top:6px; padding-top:6px; }
+  .plan-head { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap;
+    gap:0 6px; line-height:1.5; margin-bottom:3px; }
+  .total, .empty, .end-day, .run .day, .run .duration, .arrow { color:var(--secondary-text-color); }
+  .run { display:grid; grid-template-columns:3em 6.3em 2em minmax(0,1fr) auto auto;
+    align-items:center; padding:2px 5px; width:calc(100% + 10px); margin:1px -5px; box-sizing:border-box;
+    border-radius:7px; min-height:24px; line-height:1.4; }
+  .run .duration { min-width:3em; text-align:right; }
+  .run .tag { font-weight:500; font-size:max(11px,.92em); margin-right:6px; }
+  .run.nearest, .run:hover, .run[aria-expanded=true] { background:color-mix(in srgb,var(--primary-color) 13%,transparent); }
+  .nearest .day, .nearest .tag { color:var(--primary-color); font-weight:500; }
+  .run .duration::after { content:"›"; padding-left:6px; display:inline-block; }
+  .run[aria-expanded=true] .duration::after { content:"⌄"; }
+  @container (max-width:400px) {
+    .detail-body { padding-inline:10px; }
+    .detail-head { column-gap:3px; }
+    .detail-name { font-size:1.1em; }
+    .detail .boost-button { padding-inline:9px; font-size:1em; }
+    .detail-side .boost-running { display:flex; gap:4px; }
+    .run { grid-template-columns:2.6em 5.7em 1.5em minmax(0,1fr) auto auto; }
+    .run .tag { margin-right:2px; }
+  }
+  @container (max-width:350px) {
+    .identity { display:contents; }
+    .state { grid-row:2; grid-column:1/-1; }
+    .detail-side:has(.boost-running, .boost-error) { grid-row:3; }
+    .detail-name { grid-column:1/3; }
+    .detail-head:has(.boost-control:not(.boost-running)) .detail-name { grid-column:1; }
+    .run { grid-template-columns:2.6em 5.5em 1.2em minmax(0,1fr) auto; }
+    .run .tag { display:none; }
+  }
+  @container (max-width:260px) {
+    .detail-head { display:flex; flex-wrap:wrap; }
+    .identity { display:block; width:calc(100% - 50px); }
+    .close { order:1; }
+    .detail-side { order:2; flex-basis:100%; }
+    .run { display:flex; flex-wrap:wrap; gap:0 6px; }
+  }
+  @media (pointer:coarse) {
+    .detail-name, .inspect, .run, .history-toggle { min-height:34px; }
+  }
+  @media (prefers-reduced-motion:reduce) { .toggle.heating { animation:none; } }
+
   @keyframes ls-glow {
     0%, 100% { box-shadow: 0 0 0 0 rgba(255,152,0,0.5); }
     50% { box-shadow: 0 0 8px 3px rgba(255,152,0,0.6); }
@@ -686,21 +884,30 @@ class LoadSchedulerCard extends HTMLElement {
     this._configJson = JSON.stringify(this._config);
     this._sig = null;
     this._selected = null; // entity id whose schedule the shared panel shows
-    this._timer = null; // auto-collapse handle for the detail panel
+    this._resetDetails();
   }
 
   set hass(hass) {
     this._hass = hass;
     boostControls(this).update(hass);
+    if (this._selected && this._historySource && this.isConnected) {
+      const key = this._historyKey(this._historyEntities(this._selected), this._historyHours());
+      if (key !== this._historySource) this._loadHistory(this._selected);
+    }
     this._render();
   }
 
   connectedCallback() {
     if (this._hass) boostControls(this).update(this._hass);
+    if (this._selected) {
+      this._loadHistory(this._selected);
+      this._armCollapse();
+    }
     this._render();
   }
 
   disconnectedCallback() {
+    this._historyRequest = null;
     this._boostUI?.disconnect();
     if (this._timer) {
       clearTimeout(this._timer);
@@ -752,46 +959,6 @@ class LoadSchedulerCard extends HTMLElement {
     return t > 0 ? fmtDuration(t) : "—";
   }
 
-  // A plain switch/light/input_boolean tile: name, on/off dot + toggle, and how
-  // long it's been on. Used for any entity that isn't a scheduler schedule sensor
-  // so this card can replace a regular entities/glance card too.
-  _basicTile(item, st) {
-    const entityId = item.entity;
-    const a = st.attributes || {};
-    const name = item.name || a.friendly_name || entityId;
-    const state = st.state;
-    const isOn = state === "on";
-    const toggleable = isOn || state === "off";
-    const selected = this._selected === entityId;
-    let toggle = "";
-    if (toggleable) {
-      toggle =
-        `<span class="toggle ${isOn ? "on" : "off"}" data-action="toggle" ` +
-        `data-entity="${esc(entityId)}" data-on="${isOn}" role="button" ` +
-        `title="${isOn ? "on" : "off"} · tap to turn ${isOn ? "off" : "on"}" ` +
-        `aria-label="${isOn ? "Turn off" : "Turn on"}">${POWER_SVG}</span>`;
-    }
-    let body = "";
-    if (isOn && st.last_changed) {
-      const mins = (Date.now() - new Date(st.last_changed)) / 60000;
-      body = `<div class="line"><span class="lk">On for</span><span class="lv">${fmtDuration(
-        mins,
-      )}</span></div>`;
-    } else if (!toggleable) {
-      // Not an on/off entity (e.g. unavailable, or a plain sensor): show state.
-      body = `<div class="line"><span class="lv muted">${esc(state)}</span></div>`;
-    }
-    return `<ha-card class="tile basic${
-      selected ? " selected" : ""
-    }" data-tile="${esc(entityId)}"><div class="ti">
-      <div class="top">
-        <span class="name">${esc(name)}</span>
-        ${toggle}
-      </div>
-      ${body}
-    </div></ha-card>`;
-  }
-
   // Optional thin charge bar for an external tank sensor (0–100 %). Renders
   // nothing (zero height) unless `item.tank_charge` names an entity that exists
   // with a finite numeric state. `a` is the schedule sensor's attributes — its
@@ -801,7 +968,7 @@ class LoadSchedulerCard extends HTMLElement {
     const ts = this._hass.states[item.tank_charge];
     if (!ts) return "";
     const num = Number(ts.state);
-    if (!isFinite(num)) return "";
+    if (ts.state == null || !String(ts.state).trim() || !Number.isFinite(num)) return "";
     const pct = Math.max(0, Math.min(100, num));
     // Continuous red→green hue; saturation high (≈90%) near empty, muted
     // (≈35%) toward full, so a full tank reads quiet and a near-empty one alarms.
@@ -815,133 +982,140 @@ class LoadSchedulerCard extends HTMLElement {
       tip += ` · ~${Math.round(ta.showers_left)} showers left`;
     }
     if (ta.calibrated === false) tip += " (calibrating…)";
-    return `<div class="tank" data-action="more-info" data-entity="${esc(
+    return `<button type="button" class="tank" data-action="more-info" data-entity="${esc(
       item.tank_charge,
     )}" title="${esc(tip)}">
       <div class="bar"><div class="fill${charging ? " charging" : ""}" style="width:${pct.toFixed(
         0,
       )}%; --tank-color:${color}"></div></div>
       <span class="pct">${Math.round(pct)}%</span>
-    </div>`;
+    </button>`;
+  }
+
+  _power(entity, status) {
+    if (!status || status === "unknown") {
+      return `<button type="button" class="toggle unknown" disabled title="${DOT_LABEL.unknown}"
+        aria-label="${DOT_LABEL.unknown}">${POWER_SVG}</button>`;
+    }
+    const on = status !== "off";
+    const action = on ? "Turn off" : "Turn on";
+    return `<button type="button" class="toggle ${status}" data-action="toggle"
+      data-entity="${esc(entity)}" data-on="${on}" aria-pressed="${on}"
+      title="${DOT_LABEL[status]} · ${action}" aria-label="${action} ${esc(entity)}">${POWER_SVG}</button>`;
   }
 
   _tile(item) {
-    const entityId = item.entity;
-    const st = this._hass.states[entityId];
-    if (!st)
-      return `<ha-card class="tile missing"><div class="ti">${esc(
-        item.name || entityId,
-      )} (unavailable)</div></ha-card>`;
+    const id = item.entity;
+    const st = this._hass.states[id];
+    if (!st) return `<ha-card class="tile missing">${esc(item.name || id)} (unavailable)</ha-card>`;
     const a = st.attributes || {};
-    // Anything that isn't one of our schedule sensors → a basic switch tile.
-    if (!(Array.isArray(a.periods) && a.config && a.config.mode)) {
-      return this._basicTile(item, st);
-    }
     const c = a.config || {};
-    const name = item.name || (a.friendly_name || entityId).replace(/\s*schedule$/i, "");
-    const controlled = c.controlled_entity;
-    const informational = c.mode === "informational" || !controlled;
-    const dc = dotClass(a);
-    const selected = this._selected === entityId;
-
-    let toggle = "";
-    if (!informational && (dc === "unknown" || dc === null)) {
-      toggle = `<span class="toggle unknown" role="img" aria-label="${DOT_LABEL.unknown}"
-        title="${DOT_LABEL.unknown}">${POWER_SVG}</span>`;
-    } else if (!informational) {
-      const on = observedRelay(a) === "on";
-      toggle =
-        `<span class="toggle ${dc}" data-action="toggle" ` +
-        `data-entity="${esc(controlled)}" data-on="${on}" role="button" ` +
-        `title="${DOT_LABEL[dc]} · tap to turn ${on ? "off" : "on"}" ` +
-        `aria-label="${on ? "Turn off" : "Turn on"}">${POWER_SVG}</span>`;
-    }
-
-    let body;
-    if (informational) {
-      body =
-        st.state && st.state !== "unknown" && st.state !== "unavailable"
-          ? `<div class="line"><span class="lk">Next</span><span class="lv wrap">${fmtClock(
-              st.state,
-            )} · ${fmtRelative(st.state)}</span></div>`
-          : `<div class="line"><span class="lv wrap muted">no run scheduled</span></div>`;
+    const scheduled = Array.isArray(a.periods) && c.mode;
+    const name = item.name || (scheduled ? (a.friendly_name || id).replace(/\s*schedule$/i, "") : a.friendly_name || id);
+    const metric = (label, value) => `<div class="metric"><span class="lk">${label}</span><span class="lv">${value}</span></div>`;
+    const selected = this._selected === id;
+    let toggle = "", body = "", flag = "";
+    if (!scheduled) {
+      if (st.state === "on" || st.state === "off") {
+        toggle = this._power(id, st.state);
+        if (st.state === "on" && Number.isFinite(Date.parse(st.last_changed))) {
+          body = metric("On for", fmtDuration(Math.max(0, Date.now() - Date.parse(st.last_changed)) / 60000));
+        }
+      } else {
+        body = `<span class="muted">${esc(st.state)}</span>`;
+      }
+    } else if (c.mode === "informational" || !c.controlled_entity) {
+      const t = Date.parse(st.state);
+      const when = Number.isFinite(t) ? `${cardFormat(this._hass, t, "day")} ${cardClock(this._hass, t)}` : "";
+      body = when ? `<span class="lk">Next</span><span class="when"><span class="lv">${esc(when)}</span>
+        <span class="muted">${esc(fmtRelative(st.state))}</span></span>` : `<span class="muted">No run scheduled</span>`;
     } else {
-      body =
-        `<div class="line"><span class="lk">Target</span><span class="lv">${this._targetText(
-          entityId,
-          a,
-        )}</span></div>` +
-        `<div class="line"><span class="lk">Today</span><span class="lv">${a.delivery_source === "unavailable"
-          ? "—" : fmtDuration(a.delivered_minutes || 0)}</span></div>`;
-      const summary = [decisionLabel(a), dc === "unknown" ? "Relay unknown" : ""].filter(Boolean).join(" · ");
-      if (summary) body += `<div class="line"><span class="lv wrap muted">${esc(summary)}</span></div>`;
+      toggle = this._power(c.controlled_entity, dotClass(a));
+      const today = a.delivery_source === "unavailable" || !Number.isFinite(a.delivered_minutes)
+        ? "—" : fmtDuration(a.delivered_minutes);
+      body = metric("Target", this._targetText(id, a)) + metric("Today", today);
+      flag = tileStatus(a);
     }
-
-    return `<ha-card class="tile${
-      selected ? " selected" : ""
-    }" data-tile="${esc(entityId)}"><div class="ti">
-      <div class="top">
-        <span class="name">${esc(name)}</span>
-        ${toggle}
+    return `<ha-card class="tile${scheduled ? "" : " basic"}${selected ? " selected" : ""}" data-tile="${esc(id)}">
+      <div class="ti">
+        <div class="top">
+          <button type="button" class="open" data-action="select" data-entity="${esc(id)}"
+            aria-expanded="${selected}" title="${esc(name)}">${esc(name)}</button>
+          ${this._tankBar(item, a)}
+        </div>
+        <div class="${toggle ? "values" : "next"}">${body}</div>
+        ${toggle}${flag}
       </div>
-      ${this._tankBar(item, a)}
-      ${body}
-    </div></ha-card>`;
+    </ha-card>`;
   }
 
-  // The single shared detail panel rendered below the grid for the selected tile:
-  // the upcoming schedule (scheduler loads) plus a 24h activity timeline.
+  _plan(a, periods, sym, advisory) {
+    const now = Date.now();
+    const rows = periods.map((p, index) => {
+      const start = Date.parse(p.start), end = Date.parse(p.end);
+      const differentDay = cardFormat(this._hass, start, "date") !== cardFormat(this._hass, end, "date");
+      const rollover = differentDay ? ` <span class="end-day">${cardFormat(this._hass, end, "day")}</span>` : "";
+      const key = `${start}/${end}`;
+      const expanded = key === this._periodOpen;
+      const tag = index === 0 ? (start <= now ? "Now" : "Next") : "";
+      return `<button type="button" class="run${tag ? " nearest" : ""}" data-action="period"
+        data-period="${key}" aria-expanded="${expanded}">
+        <span class="day">${cardFormat(this._hass, start, "day")}</span>
+        <span>${cardClock(this._hass, start)}</span><span class="arrow">→</span>
+        <span>${cardClock(this._hass, end)}${rollover}</span><span class="tag">${tag}</span>
+        <span class="duration">${fmtDuration((end - start) / 60000)}</span>
+      </button>${expanded ? periodDetails(p, a.config, sym) : ""}`;
+    }).join("");
+    const totals = [];
+    if (periods.length) {
+      // If the card outlives a plan refresh, never include elapsed rows in the displayed total.
+      const all = periods.length === a.periods.length;
+      const minutes = periods.reduce((n,p) => n + (Date.parse(p.end) - Date.parse(p.start)) / 60000, 0);
+      totals.push(`${fmtDuration(minutes)} total`);
+      const cost = all ? a.est_cost : periods.every(p => Number.isFinite(p.est_cost))
+        ? periods.reduce((n,p) => n + p.est_cost, 0) : null;
+      if (Number.isFinite(cost)) totals.push(`Est. ${sym}${cost.toFixed(2)}`);
+    }
+    return `<div class="plan"><div class="plan-head"><strong>${advisory ? "Suggested runs" : "Planned runs"}</strong>
+      <span class="total">${totals.join(" · ")}</span></div>
+      ${rows || '<div class="empty">No runs scheduled.</div>'}</div>`;
+  }
+
   _detail() {
     if (!this._selected) return "";
     const st = this._hass.states[this._selected];
     if (!st) return "";
     const a = st.attributes || {};
     const c = a.config || {};
-    const item = this._entities().find((e) => e.entity === this._selected);
-    const name =
-      (item && item.name) || (a.friendly_name || this._selected).replace(/\s*schedule$/i, "");
-    const isScheduler = Array.isArray(a.periods) && a.config && a.config.mode;
-    // Clicking the title opens the controlled switch's more-info (or the
-    // schedule sensor itself for informational loads with nothing to control).
-    const moreEntity = c.controlled_entity || this._selected;
-    let main = "";
-    if (isScheduler) {
-      const sym = currencySymbol(this._hass);
-      const ps = a.periods || [];
-      main += ps.length
-        ? ps
-            .map((p) => {
-              const mins = (new Date(p.end) - new Date(p.start)) / 60000;
-              return `<div class="prow">${fmtClock(p.start)} → ${fmtClock(p.end)} · ${fmtDuration(
-                mins,
-              )}</div>`;
-            })
-            .join("")
-        : `<div class="prow muted">No runs scheduled.</div>`;
-      const tot = [];
-      if (a.scheduled_minutes) tot.push(`${fmtDuration(a.scheduled_minutes)} total`);
-      if (a.est_cost) tot.push(`est ${sym}${a.est_cost.toFixed(2)}`);
-      if (tot.length) main += `<div class="prow tot">${tot.join(" · ")}</div>`;
-      const facts = decisionFacts(a);
-      if (facts) {
-        main = `<div class="prow"><strong>${esc(decisionLabel(a))}</strong> · ${esc(facts)}</div>${main}`;
+    const item = this._entities().find(e => e.entity === this._selected);
+    const name = item?.name || (a.friendly_name || this._selected).replace(/\s*schedule$/i, "");
+    const scheduled = Array.isArray(a.periods) && c.mode;
+    const advisory = c.mode === "informational" || !c.controlled_entity;
+    const sym = currencySymbol(this._hass);
+    let status = esc(st.state), reason = "", plan = "", boost = "";
+    if (scheduled) {
+      const periods = a.periods.filter(p => Date.parse(p.start) < Date.parse(p.end) && Date.parse(p.end) > Date.now());
+      status = currentSummary(a, periods, advisory) +
+        `<button type="button" class="inspect" data-action="why" aria-expanded="${!!this._whyOpen}">Why?</button>`;
+      if (this._whyOpen) {
+        const facts = [decisionLabel(a), decisionFacts(a)].filter(Boolean).join(" · ");
+        const decision = facts && !relayWarning(a) ? `<div><strong>${esc(facts)}</strong></div>` : "";
+        reason = `<div class="reason">${decision}<div>${rationaleText(a, sym)}</div>${priceReason(a, sym)}</div>`;
       }
+      plan = this._plan(a, periods, sym, advisory);
+      if (!advisory) boost = this._boostHtml(item, a);
     }
-    // Keep boost controls beside the schedule where there is room, otherwise
-    // let them wrap intact below it.
-    const side = this._boostHtml(item, a);
-    const cols = side
-      ? `<div class="detail-cols"><div class="detail-main">${main}</div>${side}</div>`
-      : main;
     return `<ha-card class="detail"><div class="detail-body">
       <div class="detail-head">
-        <span class="detail-name" data-action="more-info" data-entity="${esc(moreEntity)}">${esc(
-          name,
-        )} — ${
-          isScheduler ? "schedule" : "activity"
-        }</span>
-        <span class="close" data-close="1">✕</span>
-      </div>${cols}${this._timelineHtml()}</div></ha-card>`;
+        <div class="identity">
+          <button type="button" class="detail-name" data-action="more-info" data-entity="${esc(c.controlled_entity || this._selected)}">
+            ${esc(name)}<span class="info" aria-hidden="true">ⓘ</span>
+          </button>
+          <div class="state">${status}</div>
+        </div>
+        ${boost}
+        <button type="button" class="close" data-action="close" aria-label="Close details">×</button>
+      </div>${reason}${plan}${this._timelineHtml()}</div></ha-card>`;
   }
 
   // How long a boost from this card should run: the per-entity override, else
@@ -964,7 +1138,7 @@ class LoadSchedulerCard extends HTMLElement {
     const ctl = loadControls(this._hass, this._selected);
     if (!ctl.boost) return ""; // informational load: nothing to boost
     const { configured, effective } = this._boostMinutes(item, a);
-    return `<div class="detail-side">${boostControls(this).html(this._selected, a, configured, effective)}</div>`;
+    return `<div class="detail-side">${boostControls(this).html(this._selected, a, configured, effective, true)}</div>`;
   }
 
   _historyHours() {
@@ -972,93 +1146,181 @@ class LoadSchedulerCard extends HTMLElement {
     return h > 0 ? Math.min(h, 168) : 24;
   }
 
-  // The on/off (and, for a heater, heating/idle) timeline bar for the selection.
-  _timelineHtml() {
-    const hours = this._historyHours();
-    const span = fmtDuration(hours * 60);
-    const h = this._historyData;
-    if (h && h.id === this._selected && h.none) return ""; // nothing to chart
-    if (!h || h.id !== this._selected) {
-      return `<div class="tlload">Loading last ${span} of activity…</div>`;
-    }
-    if (h.error) return `<div class="tlload">Activity history unavailable.</div>`;
-    if (!h.segments || !h.segments.length) {
-      return `<div class="tlload">No activity in the last ${span}.</div>`;
-    }
-    const segs = h.segments
-      .map((s) => {
-        const dur = Math.max(0, s.end - s.start);
-        const range = `${fmtClock(new Date(s.start).toISOString())} – ${fmtClock(
-          new Date(s.end).toISOString(),
-        )}`;
-        return `<span class="seg ${s.status}" style="flex:${dur}" data-status="${s.status}" data-range="${esc(
-          range,
-        )}"></span>`;
-      })
-      .join("");
-    // The tooltip is positioned/filled on hover or tap (see _showTip).
-    return `<div class="tlwrap"><div class="tl">${segs}</div>
-      <div class="tltip" hidden></div>
-      <div class="tlcap"><span>${span} ago</span><span>now</span></div></div>`;
+  _historyDuration(ms, exact = false) {
+    const seconds = Math.floor(ms / 1000);
+    if (seconds < 1) return "<1s";
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = fmtDuration(Math.floor(seconds / 60));
+    return exact && seconds % 60 ? `${minutes} ${seconds % 60}s` : minutes;
   }
 
-  // Which real entities back the timeline, and how to read their status.
+  _historyRange(start, end) {
+    const first = new Date(start);
+    const last = new Date(end);
+    const firstDay = cardFormat(this._hass, first, "date");
+    const lastDay = cardFormat(this._hass, last, "date");
+    return `${firstDay} ${cardClock(this._hass, first, true)} – ${firstDay === lastDay ? "" : `${lastDay} `}${cardClock(this._hass, last, true)}`;
+  }
+
+  _historyLabel(status, mode) {
+    return {
+      heating: "Heating",
+      idle: "Powered idle",
+      on: mode === "basic" ? "On" : "Relay on",
+      off: mode === "basic" ? "Off" : "Relay off",
+      unknown: "Unknown",
+    }[status];
+  }
+
+  _historySummary(segments) {
+    const totals = { heating: 0, idle: 0, on: 0, off: 0, unknown: 0 };
+    const interruptions = new Set();
+    const powered = (s) => s && (s.status === "heating" || s.status === "idle" || s.status === "on");
+    for (const [i, segment] of segments.entries()) {
+      const ms = segment.end - segment.start;
+      totals[segment.status] += ms;
+      const before = segments[i - 1];
+      const after = segments[i + 1];
+      if (segment.status === "off" && ms <= 60000 && powered(before) && powered(after) &&
+          before.end === segment.start && segment.end === after.start) {
+        interruptions.add(i);
+      }
+    }
+    return { totals, interruptions };
+  }
+
+  _historyTrack(history) {
+    const { segments, interruptions, mode, start, end } = history;
+    const markers = [];
+    const spans = segments.map((segment, i) => {
+      const { start: from, end: to, status } = segment;
+      const label = interruptions.has(i) ? "Brief relay stop" : this._historyLabel(status, mode);
+      const duration = to - from;
+      const details = `data-status="${status}" data-label="${esc(label)}" data-start="${from}" data-end="${to}"`;
+      if (interruptions.has(i)) {
+        const position = ((from - start) + duration / 2) / (end - start) * 100;
+        markers.push(`<span class="seg stop-marker" style="left:${position}%" ${details}></span>`);
+      }
+      return `<span class="seg ${status}" style="flex:${duration}" ${details}></span>`;
+    });
+    return `<div class="tl">${spans.join("")}${markers.join("")}</div>`;
+  }
+
+  _historyLog(history) {
+    return `<ul class="history-log" aria-label="Activity intervals">${history.segments.map((segment, i) => {
+      const interrupted = history.interruptions.has(i);
+      const label = interrupted ? "Brief relay stop" : this._historyLabel(segment.status, history.mode);
+      return `<li class="history-event${interrupted ? " history-stop" : ""}">
+        <span>${esc(this._historyRange(segment.start, segment.end))}</span>
+        <span>${esc(label)} · ${esc(this._historyDuration(segment.end - segment.start, true))}</span>
+      </li>`;
+    }).join("")}</ul>`;
+  }
+
+  _timelineHtml() {
+    const selected = this._selected;
+    const info = this._historyEntities(selected);
+    if (!info) return "";
+    const hours = this._historyHours();
+    const span = fmtDuration(hours * 60);
+    const history = this._historyData;
+    if (!history || history.id !== selected || history.key !== this._historyKey(info, hours)) {
+      return `<div class="history-block tlload">Loading last ${span} of activity…</div>`;
+    }
+    if (history.error) return `<div class="history-block tlload">Activity history unavailable.</div>`;
+
+    const { totals, interruptions, mode } = history;
+    const summary = Object.entries(totals)
+      .filter(([status, duration]) => duration > 0 && (status !== "off" || duration === history.end - history.start))
+      .map(([status, duration]) => `${this._historyDuration(duration)} ${this._historyLabel(status, mode).toLowerCase()}`);
+    const count = interruptions.size;
+    if (count) summary.push(`${count} brief relay stop${count === 1 ? "" : "s"}`);
+    const dot = totals.heating ? "heating" : totals.idle ? "idle" : totals.on ? "on" : "";
+    const ticks = [`${span} ago`, ...[0.75, 0.5, 0.25].map((x) => fmtDuration(hours * 60 * x)), "Now"];
+    const activity = summary.join(" · ");
+    const track = history.track ??= this._historyTrack(history);
+    const log = this._historyOpen ? (history.log ??= this._historyLog(history)) : "";
+    return `<div class="history-block">
+      <button type="button" class="history-toggle" data-action="history" aria-expanded="${!!this._historyOpen}"
+        aria-label="Activity log for the last ${span} · ${esc(activity)}">
+        <span>Last ${span}</span>
+        <span class="history-summary">${dot ? `<span class="history-dot ${dot}"></span>` : ""}${esc(activity)}
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></span>
+      </button>
+      <div class="tlwrap">${track}<div class="tltip" hidden></div></div>
+      <div class="tlcap" aria-hidden="true">${ticks.map((tick) => `<span>${tick}</span>`).join("")}</div>
+      ${history.noRecords ? `<div class="tlload">No relay history recorded.</div>` : ""}
+      ${log}
+    </div>`;
+  }
+
+  // Informational loads have no relay activity of their own.
   _historyEntities(selectedId) {
-    const st = this._hass.states[selectedId];
+    const st = this._hass?.states?.[selectedId];
     if (!st) return null;
     const a = st.attributes || {};
     const c = a.config || {};
     if (Array.isArray(a.periods) && c.mode) {
-      if (!c.controlled_entity) return null; // informational: nothing to chart
+      if (c.mode === "informational" || !c.controlled_entity) return null;
       const fbSt = c.feedback_entity && this._hass.states[c.feedback_entity];
       return {
         controlled: c.controlled_entity,
         feedback: c.feedback_entity || null,
         idleW: Number(c.feedback_idle_w) || 0,
-        // History is fetched with no_attributes, so the unit comes from the
-        // live state; a sensor's unit doesn't change within the window.
-        feedbackUnit:
-          fbSt && fbSt.attributes ? fbSt.attributes.unit_of_measurement : undefined,
+        feedbackUnit: fbSt?.attributes?.unit_of_measurement,
         mode: "scheduler",
       };
     }
     return { controlled: selectedId, feedback: null, idleW: 0, mode: "basic" };
   }
 
+  _historyKey(info, hours) {
+    return JSON.stringify([info, hours, this._hass?.locale, this._hass?.language, this._hass?.config?.time_zone]);
+  }
+
   async _loadHistory(selectedId) {
     const info = this._historyEntities(selectedId);
-    if (!info) {
-      this._historyData = { id: selectedId, none: true };
-      return;
-    }
+    const request = {};
+    this._historyRequest = request;
     const hours = this._historyHours();
-    const end = new Date();
-    const start = new Date(end.getTime() - hours * 3600000);
-    const ids = info.feedback ? [info.controlled, info.feedback] : [info.controlled];
+    const key = this._historyKey(info, hours);
+    this._historySource = key;
+    if (!info) return;
+    const end = Date.now();
+    const start = end - hours * 3600000;
+    const isCurrent = () => this._historyRequest === request && this._selected === selectedId &&
+      key === this._historyKey(this._historyEntities(selectedId), this._historyHours());
+    const ids = info.feedback && info.feedback !== info.controlled
+      ? [info.controlled, info.feedback] : [info.controlled];
     let data;
     try {
       const res = await this._hass.callWS({
         type: "history/history_during_period",
-        start_time: start.toISOString(),
-        end_time: end.toISOString(),
+        start_time: new Date(start).toISOString(),
+        end_time: new Date(end).toISOString(),
         entity_ids: ids,
+        include_start_time_state: true,
         minimal_response: true,
         no_attributes: true,
         significant_changes_only: true,
       });
-      if (this._selected !== selectedId) return; // selection changed mid-fetch
+      if (!isCurrent()) return;
+      if (!res || typeof res !== "object" || Array.isArray(res)) throw new Error("Invalid history");
       const ctrl = this._normSeries(res[info.controlled]);
       const fb = info.feedback ? this._normSeries(res[info.feedback]) : null;
+      const segments = this._buildSegments(start, end, ctrl, fb, info);
       data = {
-        id: selectedId,
-        segments: this._buildSegments(start.getTime(), end.getTime(), ctrl, fb, info),
+        id: selectedId, key, start, end, mode: info.mode, segments,
+        noRecords: !ctrl.some((row) => row.t < end),
+        ...this._historySummary(segments),
       };
     } catch (err) {
-      data = { id: selectedId, error: true };
+      data = { id: selectedId, key, error: true };
     }
-    if (this._selected !== selectedId) return;
+    if (!isCurrent()) return;
     this._historyData = data;
-    this._sig = null; // force a one-off rebuild to show the timeline
+    this._tipPinned = false;
+    this._sig = null;
     this._render();
   }
 
@@ -1067,15 +1329,11 @@ class LoadSchedulerCard extends HTMLElement {
     if (!Array.isArray(arr)) return [];
     const out = [];
     for (const e of arr) {
-      const state = e.s != null ? e.s : e.state;
-      if (state == null) continue;
-      let t;
-      if (e.lc != null) t = e.lc * 1000;
-      else if (e.lu != null) t = e.lu * 1000;
-      else if (e.last_changed) t = Date.parse(e.last_changed);
-      else if (e.last_updated) t = Date.parse(e.last_updated);
-      else continue;
-      out.push({ t, state });
+      const state = e?.s ?? e?.state;
+      if (typeof state !== "string") continue;
+      const t = e.lc != null ? e.lc * 1000 : e.lu != null ? e.lu * 1000 :
+        Date.parse(e.last_changed || e.last_updated);
+      if (Number.isFinite(t)) out.push({ t, state });
     }
     out.sort((x, y) => x.t - y.t);
     return out;
@@ -1089,16 +1347,14 @@ class LoadSchedulerCard extends HTMLElement {
     if (fb) for (const e of fb) if (e.t > start && e.t < end) times.add(e.t);
     const sorted = [...times].sort((a, b) => a - b);
     sorted.push(end);
-    // Value in force at t (the last sample with e.t <= t; null before the
-    // first). The boundaries are visited in ascending order, so each series
-    // keeps a cursor that only moves forward — O(n) overall instead of a
-    // rescan per boundary (a power sensor logs 10-20k points a day).
+    // Each cursor advances only once through its samples. No state before
+    // the first sample is known unless Recorder returned a window baseline.
     const stepper = (series) => {
       let i = 0;
-      let v = null;
+      let value = null;
       return (t) => {
-        while (i < series.length && series[i].t <= t) v = series[i++].state;
-        return v;
+        while (i < series.length && series[i].t <= t) value = series[i++].state;
+        return value;
       };
     };
     const ctrlAt = stepper(ctrl);
@@ -1112,11 +1368,11 @@ class LoadSchedulerCard extends HTMLElement {
       let status = relay === "on" || relay === "off" ? relay : "unknown";
       if (relay === "on" && info.mode === "scheduler" && fbAt) {
         const v = fbAt(t0);
-        const p = parseFloat(v);
+        const p = typeof v === "string" && v.trim() ? Number(v) : NaN;
         if (Number.isFinite(p)) {
           status = powerToWatts(p, info.feedbackUnit) >= info.idleW ? "heating" : "idle";
         } else if (v === "on" || v === "heating") status = "heating";
-        else if (v === "off") status = "idle";
+        else if (v === "off" || v === "idle") status = "idle";
       }
       const last = segs[segs.length - 1];
       if (last && last.status === status) last.end = t1;
@@ -1125,44 +1381,49 @@ class LoadSchedulerCard extends HTMLElement {
     return segs;
   }
 
-  // (Re)start the auto-collapse countdown. Also called from the panel's own
-  // controls, so interacting with one doesn't leave the user a second away
-  // from the panel vanishing under them.
+  _resetDetails() {
+    clearTimeout(this._timer);
+    this._timer = null;
+    this._whyOpen = false;
+    this._historyOpen = false;
+    this._periodOpen = null;
+    this._tipPinned = false;
+    this._historyRequest = null;
+    this._historySource = null;
+    this._historyData = null;
+  }
+
   _armCollapse() {
-    if (this._timer) clearTimeout(this._timer);
+    clearTimeout(this._timer);
+    this._timer = null;
+    if (!this._selected || this.isConnected === false) return;
     this._timer = setTimeout(() => {
-      const root = this.getRootNode?.();
-      const active = root?.activeElement || document.activeElement;
-      if (this._boostUI?.busy || (this.contains?.(active) && active?.closest?.("[data-boost-entity]"))) {
+      const active = this._root.getRootNode().activeElement;
+      const inspecting = this._whyOpen || this._periodOpen || this._historyOpen || this._tipPinned;
+      if (inspecting || this._boostUI?.busy || active?.closest?.("[data-boost-entity]") ||
+          (active?.closest?.(".detail") && active.matches(":focus-visible"))) {
+        // A paused panel can stay open across tariff boundaries. Refresh only
+        // the selected history while visible, never on every hass state event.
+        if (this._historyOpen && !document.hidden) this._loadHistory(this._selected);
         this._armCollapse();
         return;
       }
-      this._selected = null;
-      this._timer = null;
-      this._render();
+      this._select(null);
     }, 60000);
   }
 
-  // Only (re)arm the auto-collapse timer when the selection actually changes —
-  // `_render` runs on every (frequent) hass update and must not reset it.
   _select(id) {
+    this._resetDetails();
     this._selected = id;
-    this._historyData = null; // show "loading" until the fetch returns
-    this._tipPinned = false;
-    if (this._timer) {
-      clearTimeout(this._timer);
-      this._timer = null;
-    }
     if (id) {
-      this._loadHistory(id); // async; re-renders the timeline when ready
+      this._loadHistory(id);
       this._armCollapse();
     }
     this._render();
   }
 
   _onClick(e) {
-    // Tap on a timeline segment → pin its tooltip (touch-friendly). Tap anywhere
-    // else first dismisses a pinned tooltip.
+    if (this._selected) this._armCollapse();
     const seg = e.target.closest(".seg");
     if (seg) {
       this._tipPinned = true;
@@ -1174,59 +1435,63 @@ class LoadSchedulerCard extends HTMLElement {
       this._hideTip();
     }
     const action = e.target.closest("[data-action]");
-    if (action) {
-      e.stopPropagation(); // never open the detail panel from a control
-      const entity = action.dataset.entity;
-      if (action.dataset.action === "more-info") {
-        if (entity) {
-          this.dispatchEvent(
-            new CustomEvent("hass-more-info", {
-              detail: { entityId: entity },
-              bubbles: true,
-              composed: true,
-            }),
-          );
-        }
+    if (!action) return;
+    e.stopPropagation();
+    const { entity, period } = action.dataset;
+    switch (action.dataset.action) {
+      case "select":
+        this._select(this._selected === entity ? null : entity);
+        return;
+      case "close": {
+        const previous = this._selected;
+        this._select(null);
+        const tile = [...this._root.querySelectorAll(".open")].find(el => el.dataset.entity === previous);
+        tile?.focus({ preventScroll:true });
         return;
       }
-      if (boostControls(this).handle(action)) return;
-      const on = action.dataset.on === "true";
-      if (this._hass && entity) {
-        this._hass.callService("homeassistant", on ? "turn_off" : "turn_on", {
-          entity_id: entity,
-        });
-      }
-      return;
+      case "more-info":
+        if (entity) this.dispatchEvent(new CustomEvent("hass-more-info", {
+          detail:{ entityId:entity }, bubbles:true, composed:true,
+        }));
+        return;
+      case "toggle":
+        if (this._hass && entity && !action.disabled) {
+          this._hass.callService("homeassistant", action.dataset.on === "true" ? "turn_off" : "turn_on", { entity_id:entity });
+        }
+        return;
+      case "why":
+        this._whyOpen = !this._whyOpen;
+        break;
+      case "history":
+        this._historyOpen = !this._historyOpen;
+        break;
+      case "period":
+        this._periodOpen = this._periodOpen === period ? null : period;
+        break;
+      default:
+        boostControls(this).handle(action);
+        return;
     }
-    if (e.target.closest("[data-close]")) {
-      this._select(null);
-      return;
-    }
-    const tile = e.target.closest("[data-tile]");
-    if (tile && tile.dataset.tile) {
-      const id = tile.dataset.tile;
-      this._select(this._selected === id ? null : id);
-    }
+    this._render();
   }
 
-  // Fill + position the activity-timeline tooltip over a segment. ``clientX``
-  // follows the cursor on hover; null centres it on the segment (tap).
   _showTip(seg, clientX) {
     if (!this._root) return;
     const wrap = this._root.querySelector(".tlwrap");
     const tip = wrap && wrap.querySelector(".tltip");
     if (!tip) return;
-    const status = seg.dataset.status;
-    // dataset hands back the *decoded* attribute, so it is raw text again here.
+    const { status, label, start, end } = seg.dataset;
+    const duration = this._historyDuration(Number(end) - Number(start), true);
+    const range = this._historyRange(Number(start), Number(end));
     tip.innerHTML =
-      `<span class="tipst"><span class="tipdot ${esc(status)}"></span>${esc(status)}</span>` +
-      `${esc(seg.dataset.range)}`;
+      `<span class="tipst"><span class="tipdot ${esc(status)}"></span>${esc(label)} · ${esc(duration)}</span>` +
+      esc(range);
     const wr = wrap.getBoundingClientRect();
     const sr = seg.getBoundingClientRect();
     const x = (clientX != null ? clientX : sr.left + sr.width / 2) - wr.left;
     tip.hidden = false;
     const half = tip.offsetWidth / 2;
-    tip.style.left = `${Math.max(half + 2, Math.min(x, wr.width - half - 2))}px`;
+    tip.style.left = `${Math.max(half, Math.min(x, wr.width - half))}px`;
   }
 
   _hideTip() {
@@ -1235,12 +1500,10 @@ class LoadSchedulerCard extends HTMLElement {
   }
 
   _onPointerMove(e) {
-    if (e.pointerType === "touch") return; // touch uses tap-to-pin
-    const tip = this._root && this._root.querySelector(".tltip");
-    if (!tip) return;
-    const seg = e.target.closest && e.target.closest(".seg");
+    if (e.pointerType === "touch") return; // tap-to-pin
+    const seg = e.target.closest?.(".seg");
     if (seg) this._showTip(seg, e.clientX);
-    else if (!this._tipPinned) tip.hidden = true;
+    else if (!this._tipPinned) this._hideTip();
   }
 
   // A compact string of everything the output depends on. HA fires `set hass`
@@ -1249,6 +1512,10 @@ class LoadSchedulerCard extends HTMLElement {
   // changes — plus a 1-minute bucket so relative times still tick.
   _signature() {
     const parts = [this._configJson, this._selected || "", Math.floor(Date.now() / 60000), this._boostUI?.revision];
+    const selected = this._hass.states[this._selected];
+    parts.push(this._whyOpen, this._historyOpen, this._periodOpen, this._hass.config?.currency,
+      this._hass.locale?.time_format, this._hass.locale?.time_zone, this._hass.locale?.language,
+      this._hass.config?.time_zone, selected?.last_updated);
     for (const it of this._entities()) {
       const st = this._hass.states[it.entity];
       if (!st) {
@@ -1257,7 +1524,7 @@ class LoadSchedulerCard extends HTMLElement {
       }
       const a = st.attributes || {};
       const c = a.config || {};
-      const periods = a.periods || [];
+      const periods = Array.isArray(a.periods) ? a.periods : [];
       parts.push(
         [
           it.entity,
@@ -1271,6 +1538,13 @@ class LoadSchedulerCard extends HTMLElement {
           a.observed_state,
           a.pending_command,
           a.delivery_source,
+          a.delivery_provisional,
+          a.remaining_minutes,
+          a.min_service_remaining,
+          a.current_buy_price,
+          a.current_effective_price,
+          a.enabled, a.status, a.solar_enabled,
+          it.entity === this._selected ? JSON.stringify([a.rationale, c]) : "",
           a.running,
           a.friendly_name,
           a.target_minutes,
@@ -1280,7 +1554,7 @@ class LoadSchedulerCard extends HTMLElement {
           a.boost_until,
           c.controlled_entity,
           c.mode,
-          periods.map((p) => `${p.start}-${p.end}`).join(","),
+          periods.map((p) => `${p.start}-${p.end}-${p.avg_cost}-${p.est_cost}-${p.source}`).join(","),
         ].join("|"),
       );
       // The tile's target reads the sibling `number` (value + unit) and the
@@ -1318,7 +1592,8 @@ class LoadSchedulerCard extends HTMLElement {
       // No outer ha-card: a plain, transparent container, so each tile is its
       // own themed <ha-card> with no surrounding border.
       this._root = document.createElement("div");
-      this.appendChild(this._root);
+      // Scope the card’s layout rules away from other Lovelace elements.
+      (this.shadowRoot || this.attachShadow?.({ mode:"open" }) || this).appendChild(this._root);
       this._root.addEventListener("click", (e) => this._onClick(e));
       this._root.addEventListener("pointermove", (e) => this._onPointerMove(e));
       this._root.addEventListener("pointerleave", () => {
@@ -1326,9 +1601,14 @@ class LoadSchedulerCard extends HTMLElement {
       });
       for (const event of ["focusin", "focusout"]) {
         this._root.addEventListener(event, e => {
-          if (e.target.closest?.("[data-boost-entity]")) this._armCollapse();
+          if (e.target.closest?.(".detail") && !this._restoringFocus) this._armCollapse();
         });
       }
+    }
+    if (this._periodOpen) {
+      const ps = this._hass.states[this._selected]?.attributes?.periods || [];
+      if (!ps.some(p => Date.parse(p.end) > Date.now() &&
+        `${Date.parse(p.start)}/${Date.parse(p.end)}` === this._periodOpen)) this._periodOpen = null;
     }
     const sig = this._signature();
     if (sig === this._sig) return; // nothing the card shows has changed
@@ -1341,7 +1621,26 @@ class LoadSchedulerCard extends HTMLElement {
     const grid = entities.length
       ? `<div class="grid">${entities.map((e) => this._tile(e)).join("")}</div>`
       : `<div class="hint">No Load Scheduler schedule sensors found — pick them in the card editor.</div>`;
-    renderWithBoostFocus(this._root, `<style>${CARD_CSS}${BOOST_CSS}</style>${title}${grid}${this._detail()}`);
+    // Keep keyboard focus on the same disclosure through HA state updates.
+    // The shared boost helper has stricter focus rules for destructive actions.
+    const active = this._root.getRootNode?.().activeElement;
+    const focus = active?.dataset?.action && !active.dataset.boostAction ? active.dataset : null;
+    const offset = this._historyOpen ? this._root.querySelector?.(".history-log")?.scrollTop : 0;
+    this._restoringFocus = true;
+    try {
+      renderWithBoostFocus(this._root, `<style>${CARD_CSS}${BOOST_CSS}${HISTORY_CSS}</style>${title}${grid}${this._detail()}`);
+      if (offset) {
+        const log = this._root.querySelector(".history-log");
+        if (log) log.scrollTop = offset;
+      }
+      if (focus) {
+        const match = [...this._root.querySelectorAll("[data-action]")].find(el =>
+          el.dataset.action === focus.action && el.dataset.entity === focus.entity && el.dataset.period === focus.period);
+        match?.focus({ preventScroll:true });
+      }
+    } finally {
+      this._restoringFocus = false;
+    }
     boostControls(this).afterRender();
   }
 }
@@ -1431,7 +1730,7 @@ function periodsHtml(a, sym) {
   const rows = ps
     .map((p) => {
       const mins = (new Date(p.end) - new Date(p.start)) / 60000;
-      const cost = p.avg_cost ? ` · ${sym}${p.avg_cost.toFixed(3)}/kWh` : "";
+      const cost = Number.isFinite(p.avg_cost) ? ` · ${sym}${p.avg_cost.toFixed(3)}/kWh` : "";
       return `<div>${fmtClock(p.start)} → ${fmtClock(p.end)} · ${fmtDuration(mins)} ${
         SOURCE_ICON[p.source] || ""
       }${cost}</div>`;
@@ -1439,7 +1738,7 @@ function periodsHtml(a, sym) {
     .join("");
   const tot = [];
   if (a.scheduled_minutes) tot.push(`${fmtDuration(a.scheduled_minutes)} total`);
-  if (a.est_cost) tot.push(`est ${sym}${a.est_cost.toFixed(2)}`);
+  if (Number.isFinite(a.est_cost) && ps.length) tot.push(`est ${sym}${a.est_cost.toFixed(2)}`);
   const totLine = tot.length ? `<div class="tot">${tot.join(" · ")}</div>` : "";
   return `<div class="periods">${rows}${totLine}</div>`;
 }
@@ -1492,15 +1791,18 @@ function skipSentence(r, a, c, sym) {
       const t = triggers.length ? triggers.join(" or ") : "a manual boost";
       return `No daily target — it can run on ${t}. No target-based run is scheduled.`;
     }
+    if (a.delivery_source === "unavailable") return "The plan has no remaining runtime. Today's measured runtime is unavailable.";
     const done = fmtDuration(a.delivered_minutes || 0);
-    return c.min_service_minutes
-      ? `Done for today — its daily minimum is already covered (${done} run).`
-      : `Done for today — the target is already met (${done} run).`;
+    if (a.target_minutes > 0) return `The daily target is covered (${done} run).`;
+    return `The daily minimum is covered (${done} run).`;
   }
   if (r.skip_reason === "no_slots_in_window") {
     return "Nothing scheduled: no price slots fall inside this load's time window yet.";
   }
   if (r.skip_reason === "all_above_cap") {
+    if (r.cap == null || r.cap_qualifying_count > 0) {
+      return "No period fits all the scheduling constraints in the current window.";
+    }
     const cap = r.cap != null ? `${sym}${esc(r.cap)}/kWh` : "your";
     const cheapest =
       r.cheapest_cost != null ? ` (cheapest is ${priceText(sym, r.cheapest_cost)})` : "";
@@ -1537,12 +1839,12 @@ function scheduledSentence(r, a, c, sym) {
     return parts.join(" ");
   }
 
-  const target = a.target_minutes || 0;
+  const target = (a.target_minutes || 0) * (c.mode === "sequential" ? c.runs_per_day || 1 : 1);
   const done = a.delivered_minutes || 0;
   if (target > 0) {
     let s = `Needs ${fmtDuration(target)} today`;
-    if (done > 0) {
-      s += `; ${fmtDuration(done)} already ran, so ${fmtDuration(a.remaining_minutes || 0)} left`;
+    if (done > 0 && a.delivery_source !== "unavailable") {
+      s += `. Already ran ${fmtDuration(done)}, with ${fmtDuration(a.remaining_minutes || 0)} left`;
     }
     parts.push(s + ".");
   } else if (c.min_service_minutes) {
@@ -1553,9 +1855,9 @@ function scheduledSentence(r, a, c, sym) {
     c.mode === "sequential"
       ? `Booked the cheapest continuous ${fmtDuration(mins)}`
       : `Booked the cheapest ${fmtDuration(mins)}`;
-  if (r.cap != null) s += ` at or below your ${sym}${esc(r.cap)}/kWh cap`;
+  if (r.cap != null && !c.min_service_minutes) s += ` at or below your ${sym}${esc(r.cap)}/kWh cap`;
   if (r.cheapest_cost != null) s += ` (cheapest ${priceText(sym, r.cheapest_cost)})`;
-  if (a.est_cost) s += ` — about ${sym}${a.est_cost.toFixed(2)}`;
+  if (Number.isFinite(a.est_cost)) s += ` — about ${sym}${a.est_cost.toFixed(2)}`;
   parts.push(s + ".");
 
   if (r.solar_enabled) {

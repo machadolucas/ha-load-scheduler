@@ -91,12 +91,18 @@ class Period:
     start: datetime
     end: datetime
     source: RunSource = RunSource.GRID
-    # Average effective €/kWh across the period, energy-weighted by minutes.
-    avg_cost: float = 0.0
+    # Average effective €/kWh, weighted by minutes. None without tariff coverage.
+    avg_cost: float | None = 0.0
 
     @property
     def minutes(self) -> float:
         return (self.end - self.start).total_seconds() / 60.0
+
+    def estimated_cost(self, draw_kw: float | None) -> float | None:
+        """Estimated run cost in euros, if both price and draw are known."""
+        if self.avg_cost is None or draw_kw is None or not math.isfinite(draw_kw) or draw_kw <= 0:
+            return None
+        return draw_kw * self.minutes / 60.0 * self.avg_cost
 
 
 @dataclass
@@ -1124,7 +1130,9 @@ def enforce_min_run_off(
             cost_min, w_gap = gap_cost(last.end, p.start) if gap_cost and gap > 0 else (0.0, 0.0)
             total = w_last + w_p + w_gap
             last.avg_cost = (
-                (last.avg_cost * w_last + p.avg_cost * w_p + cost_min) / total if total else 0.0
+                (last.avg_cost * w_last + p.avg_cost * w_p + cost_min) / total
+                if total and last.avg_cost is not None and p.avg_cost is not None
+                else None
             )
             last.source = last.source if last.source == p.source else RunSource.MIXED
             last.end = max(last.end, p.end)
@@ -1156,7 +1164,11 @@ def merge_periods(periods: list[Period]) -> list[Period]:
         if p.start <= last.end:
             w_last, w_p = last.minutes, p.minutes
             total = w_last + w_p
-            last.avg_cost = (last.avg_cost * w_last + p.avg_cost * w_p) / total if total else 0.0
+            last.avg_cost = (
+                (last.avg_cost * w_last + p.avg_cost * w_p) / total
+                if total and last.avg_cost is not None and p.avg_cost is not None
+                else None
+            )
             last.source = last.source if last.source == p.source else RunSource.MIXED
             last.end = max(last.end, p.end)
         else:

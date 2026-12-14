@@ -125,6 +125,29 @@ async def test_exact_price_boundary_releases_without_source_event(hass, freezer)
     assert hass.states.get(sensor).attributes["current_buy_price"] == 0.2
 
 
+async def test_price_attributes_cross_tariff_boundary_without_keep_on(hass, freezer):
+    entry, sid, on, off = await setup(hass, price=0, config={"keep_on_price": None})
+    sensor = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{sid}_schedule")
+
+    def attrs():
+        return hass.states.get(sensor).attributes
+
+    assert attrs()["current_buy_price"] == attrs()["current_effective_price"] == 0
+    boundary = entry.runtime_data.keep_on_price_slots()[0].end
+    freezer.move_to(boundary)
+    async_fire_time_changed(hass, boundary)
+    await hass.async_block_till_done()
+    assert attrs()["current_buy_price"] == attrs()["current_effective_price"] == 0.2
+    assert not on and not off
+
+    stale = hass.states.get("sensor.prices").attributes
+    hass.states.async_set("sensor.prices", "unavailable", stale)
+    await hass.async_block_till_done()
+    assert attrs()["current_buy_price"] is None
+    assert attrs()["current_effective_price"] is None
+    assert not on and not off
+
+
 async def test_future_price_interval_engages_without_source_event(hass, freezer):
     entry, _, on, _ = await setup(hass, price=0.2)
     attrs = prices(0.2)

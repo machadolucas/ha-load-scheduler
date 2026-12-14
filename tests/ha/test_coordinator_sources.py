@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 
+import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
@@ -338,7 +340,7 @@ async def test_brief_price_dropout_keeps_the_plan_not_the_failsafe(hass: HomeAss
 async def test_long_price_dropout_falls_back_to_the_failsafe(hass: HomeAssistant) -> None:
     now = dt_util.now().replace(minute=0, second=0, microsecond=0)
     hass.states.async_set("sensor.prices", "ok", {"data_today": _slots(now, 24, 0.1)})
-    entry = await _setup(hass, {}, {**LOAD, "failsafe_start": "00:00:00"})
+    entry = await _setup(hass, {}, {**LOAD, "failsafe_start": "00:00:00", "draw_kw": 2})
     coord = entry.runtime_data
     sid = next(iter(entry.subentries))
 
@@ -350,6 +352,30 @@ async def test_long_price_dropout_falls_back_to_the_failsafe(hass: HomeAssistant
     assert len(plan.periods) == 1
     assert plan.periods[0].minutes == 60
     assert dt_util.as_local(plan.periods[0].start).time() == time(0, 0)
+    assert plan.periods[0].avg_cost is None
+    assert plan.est_cost is None
+
+
+@pytest.mark.parametrize(
+    ("buy", "minutes", "expected"), [(0, 15, 0), (-0.08, 15, -0.04), (0, 30, None)]
+)
+async def test_boost_cost_requires_full_coverage_and_keeps_real_zero_and_negative_prices(
+    hass, freezer, buy, minutes, expected
+):
+    now = datetime(2026, 6, 17, 9, tzinfo=UTC)
+    freezer.move_to(now)
+    hass.states.async_set("sensor.prices", "ok", {"data_today": _slots(now, 1, buy, minutes=15)})
+    entry = await _setup(hass, {}, {**LOAD, "target_minutes": 0, "draw_kw": 2})
+    coord = entry.runtime_data
+    sid = next(iter(entry.subentries))
+    await coord.async_boost(sid, minutes)
+
+    sensor = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{sid}_schedule")
+    attrs = hass.states.get(sensor).attributes
+    (period,) = attrs["periods"]
+    assert attrs["scheduled_minutes"] == minutes
+    assert period["avg_cost"] == (buy if expected is not None else None)
+    assert period["est_cost"] == attrs["est_cost"] == expected
 
 
 async def test_safety_net_tick_is_pinned_to_the_clock(hass: HomeAssistant) -> None:

@@ -70,7 +70,7 @@ async def async_get_config_entry_diagnostics(
                         "start": p.start.isoformat(),
                         "end": p.end.isoformat(),
                         "source": str(p.source),
-                        "avg_cost": round(p.avg_cost, 5),
+                        "avg_cost": round(p.avg_cost, 5) if p.avg_cost is not None else None,
                     }
                     for p in plan.periods
                 ],
