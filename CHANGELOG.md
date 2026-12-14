@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.20.3 — 2026-12-14
+
+- Prevented a brief heating pulse while a multi-sensor temperature average
+  is still loading. During the first two minutes after setup, an incomplete
+  cold average gets up to ten seconds to settle. Complete cold readings
+  and individual sensors still trigger protection immediately. A timer
+  rechecks persistent cold even if other sensors or prices never arrive.
+
 ## 0.20.2 — 2026-12-14
 
 - Fixed a regression that could keep a scattered load running for hours

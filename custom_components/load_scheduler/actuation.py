@@ -60,7 +60,7 @@ import logging
 from datetime import datetime, timedelta
 
 from homeassistant.const import SERVICE_TURN_OFF, SERVICE_TURN_ON
-from homeassistant.core import Context, Event, HomeAssistant, callback
+from homeassistant.core import Context, Event, HomeAssistant, State, callback
 from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_state_change_event,
@@ -87,6 +87,8 @@ from .const import (
     EVENT_RUN_STARTED,
     MANUAL_OVERRIDE_GRACE_S,
     TEMP_FLOOR_HYSTERESIS,
+    TEMP_STARTUP_CONFIRM_S,
+    TEMP_STARTUP_WINDOW_S,
 )
 from .coordinator import LoadSchedulerCoordinator
 from .divert import DivertCandidate, decide_divert
@@ -161,6 +163,8 @@ class LoadActuator:
         # Loads whose low-temp safety floor is currently engaged: the hysteresis
         # latch (engage below temp_min, release at temp_min + hysteresis).
         self._floor_active: set[str] = set()
+        self._temp_startup_until = dt_util.utcnow() + timedelta(seconds=TEMP_STARTUP_WINDOW_S)
+        self._temp_confirm_at: dict[str, datetime] = {}
         # Explicit stop requests (boost cancel) whose off hasn't been observed
         # yet: subentry_id → when requested. While set, the load is held off and
         # the off retried, so a lost turn_off can't leave a cancelled run going.
@@ -702,17 +706,50 @@ class LoadActuator:
             return False
         return True
 
+    def _waiting_for_average(self, state: State) -> bool:
+        """Confirm a cold partial aggregate once per sensor during hub startup."""
+        now = dt_util.utcnow()
+        if now >= self._temp_startup_until:
+            return False
+        members = state.attributes.get("entity_id")
+        if not isinstance(members, (list, tuple)) or len(members) < 2:
+            return False
+        if all(
+            isinstance(member, str) and _as_float(self._hass.states.get(member)) is not None
+            for member in members
+        ):
+            return False
+
+        # A second room can correct the average in milliseconds. Use a fixed
+        # deadline shared by loads, never extended by more partial readings.
+        # The boundary timer wakes even if no more readings arrive.
+        if state.entity_id not in self._temp_confirm_at:
+            self._temp_confirm_at[state.entity_id] = min(
+                now + timedelta(seconds=TEMP_STARTUP_CONFIRM_S), self._temp_startup_until
+            )
+            self._schedule_next_boundary()
+        return now < self._temp_confirm_at[state.entity_id]
+
     def _temp_floor(self, sid: str, cfg: LoadConfig) -> bool:
         """Whether the low-temp safety floor holds the load on (with hysteresis).
 
         An unreadable sensor releases the floor, as before: forcing heat
         regardless of price needs evidence the room is cold.
         """
-        temp = _as_float(self._hass.states.get(cfg.temp_entity)) if cfg.temp_entity else None
+        state = self._hass.states.get(cfg.temp_entity) if cfg.temp_entity else None
+        temp = _as_float(state)
         if temp is not None and (
             temp < cfg.temp_min
             or (sid in self._floor_active and temp < cfg.temp_min + TEMP_FLOOR_HYSTERESIS)
         ):
+            if (
+                sid not in self._floor_active
+                and state is not None
+                and self._waiting_for_average(state)
+            ):
+                # Don't latch a transient dip, cut existing heat, or prevent
+                # normal scheduling/boost from starting an idle load.
+                return self._controlled_is_on(cfg)
             self._floor_active.add(sid)
             return True
         self._floor_active.discard(sid)
@@ -875,6 +912,7 @@ class LoadActuator:
             if t > now
         ]
         bounds.extend(t for t in self._override_until.values() if t > now)
+        bounds.extend(t for t in self._temp_confirm_at.values() if t > now)
         # Price edges matter even with an empty plan (e.g. a zero-target floor
         # heater). Do not leave yesterday's cheap override on until a refresh.
         if any(

@@ -80,7 +80,7 @@ solar entity ─┘ solar_source + baseline → excess ───┤
 - **A period end replans before it acts.** The actuator checks for expired
   periods on every reconcile. Timer and sensor events share a single refresh
   and defer scheduled off commands for the affected loads. Manual stops and
-  low-temperature protection remain immediate. On failure or a 30-second
+  confirmed low-temperature protection remain immediate. On failure or a 30-second
   timeout the previous schedule expires normally. The 5-minute safety-net
   replan remains pinned to the clock (`:00:02`, `:05:02`, …).
 - **Candidate slots are clipped to the window.** A slot straddling `now` or the
@@ -133,6 +133,15 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   `COMMAND_RESEND_S`, and the low-temp floor latches until `temp_min +
   TEMP_FLOOR_HYSTERESIS`. The floor is checked before a plan error, so a dead
   price feed doesn't disable it.
+- **Startup temperatures.** An aggregate can briefly report the first
+  available room as the whole house. During the first 120 seconds after
+  setup, if a cold aggregate lists multiple `entity_id` members and any
+  reading is missing, the actuator allows up to 10 seconds for confirmation.
+  Loads using the same sensor share one deadline. No partial dip latches the
+  override during this wait. Existing heat continues and normal schedules
+  can still start. Individual sensors and complete cold averages act
+  immediately. The boundary timer rechecks even with no sensor updates or
+  prices, so a missing member cannot keep a cold load off indefinitely.
 - **Coexist (top-up) loads** (`coexist`): the integration only ever switches the
   load *on*, and only switches *off* a run it started itself — it never turns off
   an externally-started run (a comfort automation, a manual flip). Lets it add

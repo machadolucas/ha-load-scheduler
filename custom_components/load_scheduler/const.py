@@ -114,6 +114,10 @@ COMMAND_RESEND_S = 60
 # once the room is back to `temp_min + this`. Without it a sensor hovering at the
 # threshold flips the relay on every sample.
 TEMP_FLOOR_HYSTERESIS = 0.5
+# Aggregate room sensors can report just their first member as HA starts.
+# Bound confirmation even if a member never reports or prices stay offline.
+TEMP_STARTUP_WINDOW_S = 120
+TEMP_STARTUP_CONFIRM_S = 10
 # Asymmetric anti-thrash dwell: slow to engage (protects relays), quick to shed
 # (so a mispredicted import doesn't linger). Relay protection comes from the
 # predictive accuracy + hysteresis, not from a long dwell — a shorter dwell would

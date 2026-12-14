@@ -8,7 +8,11 @@ from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    async_mock_service,
+)
 
 from custom_components.load_scheduler.const import (
     DOMAIN,
@@ -50,6 +54,118 @@ async def _setup(hass: HomeAssistant, hub: dict, load: dict) -> MockConfigEntry:
 
 
 LOAD = {"name": "Heater", "mode": "non_sequential", "target_minutes": 60}
+
+
+_GROUP = {"entity_id": ["sensor.first", "sensor.second"]}
+_HEAT = {
+    **LOAD,
+    "target_minutes": 0,
+    "temp_entity": "sensor.indoor",
+    "temp_min": 18,
+    "controlled_entity": "switch.heater",
+}
+
+
+async def test_partial_cold_average_during_boot_never_pulses_or_latches(hass, freezer):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    hass.states.async_set("switch.heater", "off")
+    entry = await _setup(hass, {}, _HEAT)
+    sid = next(iter(entry.subentries))
+    assert entry.runtime_data.data[sid].error == ERROR_AWAITING_PRICES
+    hass.states.async_set("sensor.first", "17.9")
+    hass.states.async_set("sensor.indoor", "17.9", _GROUP)
+    await hass.async_block_till_done()
+    assert not on
+    # Second room reports while the first measurement is still below the
+    # usual hysteresis release point. No phantom latch or delayed command.
+    hass.states.async_set("sensor.second", "18.3")
+    hass.states.async_set("sensor.indoor", "18.1", _GROUP)
+    await hass.async_block_till_done()
+    assert not entry.runtime_data.actuator.diagnostics(sid)["floor_active"]
+    freezer.tick(timedelta(seconds=11))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert not on and not off
+
+
+async def test_complete_cold_average_heats_immediately_without_prices(hass):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    hass.states.async_set("switch.heater", "off")
+    hass.states.async_set("sensor.first", "17.9")
+    hass.states.async_set("sensor.indoor", "17.9", _GROUP)
+    await _setup(hass, {}, _HEAT)
+    assert not on
+    hass.states.async_set("sensor.second", "17.5")
+    hass.states.async_set("sensor.indoor", "17.7", _GROUP)
+    await hass.async_block_till_done()
+    assert len(on) == 1
+
+
+async def test_partial_cold_average_rechecks_even_if_prices_and_a_room_never_load(hass, freezer):
+    freezer.move_to("2026-01-02 10:01:00")
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    hass.states.async_set("switch.heater", "off")
+    hass.states.async_set("sensor.first", "17.9")
+    hass.states.async_set("sensor.second", "unavailable")
+    hass.states.async_set("sensor.indoor", "17.9", _GROUP)
+    await _setup(hass, {}, _HEAT)
+    freezer.tick(timedelta(seconds=8))
+    hass.states.async_set("sensor.indoor", "17.8", _GROUP)
+    await hass.async_block_till_done()
+    assert not on
+    freezer.tick(timedelta(seconds=2))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert len(on) == 1
+
+
+async def test_partial_cold_average_keeps_an_existing_run(hass):
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    now = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    hass.states.async_set("sensor.prices", "ok", {"data_today": _slots(now, 24, 0.3)})
+    hass.states.async_set("switch.heater", "on")
+    hass.states.async_set("sensor.first", "17.9")
+    hass.states.async_set("sensor.indoor", "17.9", _GROUP)
+    await _setup(hass, {}, _HEAT)
+    assert not off
+
+
+async def test_partial_average_does_not_block_scheduled_heat(hass):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    now = dt_util.now().replace(second=0, microsecond=0)
+    hass.states.async_set("sensor.prices", "ok", {"data_today": _slots(now, 24, 0.05)})
+    hass.states.async_set("switch.heater", "off")
+    hass.states.async_set("sensor.first", "17.9")
+    hass.states.async_set("sensor.indoor", "17.9", _GROUP)
+    entry = await _setup(hass, {}, {**_HEAT, "target_minutes": 60})
+    sid = next(iter(entry.subentries))
+    assert len(on) == 1
+    assert not entry.runtime_data.actuator.diagnostics(sid)["floor_active"]
+
+
+async def test_unloading_during_confirmation_cancels_the_recheck(hass, freezer):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    hass.states.async_set("switch.heater", "off")
+    hass.states.async_set("sensor.first", "17.9")
+    hass.states.async_set("sensor.indoor", "17.9", _GROUP)
+    entry = await _setup(hass, {}, _HEAT)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    freezer.tick(timedelta(seconds=11))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert not on
+
+
+async def test_partial_cold_average_outside_startup_is_immediate(hass, freezer):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    hass.states.async_set("switch.heater", "off")
+    await _setup(hass, {}, _HEAT)
+    freezer.tick(timedelta(minutes=3))
+    hass.states.async_set("sensor.first", "17.9")
+    hass.states.async_set("sensor.indoor", "17.9", _GROUP)
+    await hass.async_block_till_done()
+    assert len(on) == 1
 
 
 async def test_dead_sell_entity_keeps_the_buy_forecast(hass: HomeAssistant) -> None:
