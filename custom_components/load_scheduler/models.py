@@ -144,6 +144,7 @@ def build_load_params(
     draw_kw: float | None = None,
     running_minutes: float = 0.0,
     stopped_minutes: float | None = None,
+    finish_quarter_until: datetime | None = None,
 ) -> LoadParams:
     """Combine static config + a (possibly runtime-overridden) target + ``now``.
 
@@ -213,7 +214,7 @@ def build_load_params(
         min_service_by=_min_service_by(cfg, now, window, delivered_minutes),
         # Only a load with a runtime target of its own: one that runs on divert
         # or a keep-on price alone must stay free to stop mid-quarter.
-        finish_quarter=total > 0,
+        finish_quarter_until=finish_quarter_until if total > 0 else None,
     )
 
 

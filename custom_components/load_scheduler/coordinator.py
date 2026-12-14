@@ -141,6 +141,9 @@ class LoadPlan:
     scheduled_minutes: float = 0.0  # sum of the planned periods' minutes
     est_cost: float = 0.0  # rough run cost (€) when the load's draw is known
     rationale: PlanRationale | None = None  # narration-ready decision facts
+    # Only the current scheduled quarter can be finished on a later refresh.
+    # This never survives a reload or comes from an override or failsafe.
+    quarter_end: datetime | None = None
 
     def active_period(self, when: datetime) -> Period | None:
         """The period containing ``when`` (UTC), if any."""
@@ -1081,6 +1084,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     # would be held back by min_off/separation for no reason.
                     if st is not None and st.state == "off" and self.actuator is not None:
                         off_since = getattr(self.actuator, "_off_since", {}).get(subentry_id)
+                previous = (self.data or {}).get(subentry_id)
                 params = build_load_params(
                     cfg,
                     now,
@@ -1088,6 +1092,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     delivered_minutes=delivered,
                     solar_enabled=solar,
                     draw_kw=cfg.draw_kw,
+                    finish_quarter_until=previous.quarter_end if previous else None,
                     running_minutes=(
                         max(0.0, (now_utc - on_since).total_seconds() / 60.0) if on_since else 0.0
                     ),
@@ -1098,6 +1103,13 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     ),
                 )
                 periods = engine.compute_plan(slots, params)
+                if (
+                    cfg.mode is engine.ScheduleMode.NON_SEQUENTIAL
+                    and rt.target_minutes > 0
+                    and not cfg.min_run_minutes
+                    and not cfg.min_off_minutes
+                ):
+                    plan.quarter_end = engine.active_quarter_end(slots, periods, now)
                 rat = rationale.explain(slots, params, periods, now=now)
             elif awaiting:
                 plan.error = ERROR_AWAITING_PRICES

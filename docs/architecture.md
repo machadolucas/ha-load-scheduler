@@ -65,9 +65,11 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   is measured to the second, and exact-minute trimming left runs of seconds and
   sub-minute holes the relay clicked through (2026-11-17). The quarter in
   progress counts as a whole quarter; a stopped load starts in it only while
-  ≥ 10 min of it remain, and a running load with a target finishes it once its
-  need drops under the dead-band. Contiguous (sequential, `min_run`) runs keep
-  exact minutes.
+  ≥ 10 min of it remain. When demand drops below the dead-band, a running
+  load with a target may finish only the quarter previously selected and
+  active. The coordinator records its end before merging boosts. Even a
+  millisecond after that end, a relay reporting on cannot claim another
+  quarter. Contiguous (sequential, `min_run`) runs keep exact minutes.
 - **A brief price dropout is ridden out.** The coordinator keeps the last good
   slots for `PRICE_DROPOUT_GRACE_S` (15 min) while they still cover now, so a
   10-second unavailable price entity no longer flips loads to their failsafe.
@@ -75,10 +77,12 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   are first read — at most the same 15 min — plans carry the error
   `awaiting_price_data`. The actuator leaves loads untouched for that error
   (no failsafe start, no owned run cut), and the price repair waits too.
-- **A period end replans before it acts.** The actuator's boundary wake-up
-  refreshes the coordinator first when a period ends there, and the 5-minute
-  safety-net replan is pinned to the clock (`:00:02`, `:05:02`, …) rather than
-  free-running from start-up.
+- **A period end replans before it acts.** The actuator checks for expired
+  periods on every reconcile. Timer and sensor events share a single refresh
+  and defer scheduled off commands for the affected loads. Manual stops and
+  low-temperature protection remain immediate. On failure or a 30-second
+  timeout the previous schedule expires normally. The 5-minute safety-net
+  replan remains pinned to the clock (`:00:02`, `:05:02`, …).
 - **Candidate slots are clipped to the window.** A slot straddling `now` or the
   deadline is admitted (so a run already under way stays eligible) but only its
   in-window part is budgeted and scheduled — otherwise the plan spends target

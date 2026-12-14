@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
+from unittest.mock import Mock
 
+import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -14,6 +17,7 @@ from pytest_homeassistant_custom_component.common import (
     async_mock_service,
 )
 
+from custom_components.load_scheduler import actuation, coordinator
 from custom_components.load_scheduler.const import DOMAIN, SAVE_DELAY, SUBENTRY_TYPE_LOAD
 
 
@@ -36,6 +40,7 @@ async def _setup(
     load_data: dict,
     cheap: tuple[int, ...],
     controlled_state: str | None = None,
+    hub_data: dict | None = None,
 ) -> MockConfigEntry:
     hass.states.async_set("sensor.prices", "ok", _price_attributes(cheap))
     if controlled_state is not None:
@@ -45,7 +50,7 @@ async def _setup(
     )
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data={"name": "Hub", "buy_price_entity": "sensor.prices"},
+        data={"name": "Hub", "buy_price_entity": "sensor.prices", **(hub_data or {})},
         unique_id="sensor.prices",
         subentries_data=[subentry],
     )
@@ -192,3 +197,157 @@ async def test_period_end_replans_before_switching_off(hass: HomeAssistant, free
 
     assert not _called_for(off, "input_boolean.heater")
     assert coord.data[sid].active_period(period.end) is not None
+
+
+@pytest.mark.parametrize("delay_ms", [0, 1, 120, 2000])
+async def test_finish_only_the_quarter_already_selected(hass, freezer, delay_ms):
+    freezer.move_to("2026-01-01 03:45:00")
+    async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    hass.states.async_set("sensor.delivered", "227.6")
+    entry = await _setup(
+        hass,
+        {
+            "name": "Floor",
+            "target_minutes": 240,
+            "min_service_minutes": 60,
+            "price_cap": 0.15,
+            "controlled_entity": "input_boolean.heater",
+            "delivered_entity": "sensor.delivered",
+        },
+        cheap=(0,),
+        controlled_state="off",
+    )
+    coord = entry.runtime_data
+    sid = next(iter(entry.subentries))
+    hass.states.async_set("input_boolean.heater", "on")
+    await hass.async_block_till_done()
+    (period,) = coord.data[sid].periods
+    freezer.move_to(period.end - timedelta(minutes=5))
+    hass.states.async_set("sensor.delivered", "237.6")
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert coord.data[sid].active_period(dt_util.utcnow()).end == period.end
+    assert not off
+
+    # The relay can still be on when the end timer runs, even several seconds late.
+    freezer.move_to(period.end + timedelta(milliseconds=delay_ms))
+    hass.states.async_set("sensor.delivered", "242.6")
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert not coord.data[sid].periods
+    assert len(off) == 1
+
+
+@pytest.mark.parametrize("event_first", [True, False])
+@pytest.mark.parametrize("continue_run", [True, False])
+async def test_live_event_racing_period_end(hass, freezer, monkeypatch, event_first, continue_run):
+    freezer.move_to("2026-01-01 03:45:00")
+    calls = []
+
+    async def echo(call):
+        calls.append(call.service)
+        hass.states.async_set("input_boolean.heater", "on" if call.service == "turn_on" else "off")
+
+    for service in ("turn_on", "turn_off"):
+        hass.services.async_register("homeassistant", service, echo)
+    hass.states.async_set("sensor.sell", "0.20")
+    entry = await _setup(
+        hass,
+        {"name": "Heater", "target_minutes": 15, "controlled_entity": "input_boolean.heater"},
+        cheap=(0,),
+        controlled_state="off",
+        hub_data={"live_sell_entity": "sensor.sell"},
+    )
+    coord = entry.runtime_data
+    sid = next(iter(entry.subentries))
+    (period,) = coord.data[sid].periods
+    assert calls == ["turn_on"]
+    calls.clear()
+    coord.runtime_for(sid).target_minutes = 45 if continue_run else 0
+    release = asyncio.Event()
+    refresh = coord.async_refresh
+    refreshes = 0
+
+    async def slow_refresh():
+        nonlocal refreshes
+        refreshes += 1
+        await release.wait()
+        await refresh()
+
+    monkeypatch.setattr(coord, "async_refresh", slow_refresh)
+    # Advance only the planner and actuator. Moving the event loop's clock
+    # would also fire the periodic tick and the sensors' own timers.
+    clock = Mock(wraps=dt_util)
+    clock.utcnow.return_value = period.end + timedelta(milliseconds=5)
+    clock.now.return_value = dt_util.as_local(clock.utcnow.return_value)
+    monkeypatch.setattr(actuation, "dt_util", clock)
+    monkeypatch.setattr(coordinator, "dt_util", clock)
+    coord.actuator._unsub_boundary()
+    try:
+        if event_first:
+            hass.states.async_set("sensor.sell", "0.24")
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        coord.actuator._boundary_fired(period.end)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        hass.states.async_set("sensor.sell", "0.25")
+        # Drain the state listener and its scheduled reconcile while the recorder waits.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        before_refresh = list(calls)
+    finally:
+        release.set()
+        await hass.async_block_till_done()
+    assert not before_refresh
+    assert refreshes == 1
+    assert calls == ([] if continue_run else ["turn_off"])
+
+
+async def test_timed_out_boundary_refresh_releases_expired_run_once(hass, freezer, monkeypatch):
+    async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    entry = await _setup(
+        hass,
+        {"name": "Floor", "target_minutes": 15, "controlled_entity": "input_boolean.heater"},
+        cheap=(0,),
+        controlled_state="on",
+    )
+    coord = entry.runtime_data
+    (period,) = next(iter(coord.data.values())).periods
+    attempts = 0
+
+    async def timeout():
+        nonlocal attempts
+        attempts += 1
+        raise TimeoutError
+
+    monkeypatch.setattr(coord, "async_refresh", timeout)
+    coord.actuator._unsub_boundary()
+    freezer.move_to(period.end)
+    coord.actuator._boundary_fired(period.end)
+    await hass.async_block_till_done()
+    assert attempts == 1
+    assert len(off) == 1
+
+
+async def test_already_satisfied_at_startup_cannot_inherit_a_quarter(hass, freezer):
+    freezer.move_to("2026-01-01 03:45:02")
+    hass.states.async_set("sensor.delivered", "300")
+    hass.states.async_set("input_boolean.heater", "on")
+    freezer.tick(timedelta(seconds=2))
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    entry = await _setup(
+        hass,
+        {
+            "name": "Floor",
+            "target_minutes": 240,
+            "min_service_minutes": 60,
+            "controlled_entity": "input_boolean.heater",
+            "delivered_entity": "sensor.delivered",
+        },
+        cheap=(0,),
+    )
+    assert not next(iter(entry.runtime_data.data.values())).periods
+    assert len(off) == 1

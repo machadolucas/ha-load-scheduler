@@ -147,11 +147,9 @@ class LoadParams:
     # switched off a minute ago could be planned straight back on, breaking
     # ``min_off`` / ``min_separation``.
     stopped_minutes: float | None = None
-    # Scattered loads with a runtime target: a run that is on finishes its
-    # quarter once the need falls under the dead-band (see
-    # ``plan_non_sequential``). Off for loads with no target of their own,
-    # whose runs come from divert or a keep-on price and must stop when those do.
-    finish_quarter: bool = False
+    # End of the quarter selected and in progress at the previous replan.
+    # A relay still reporting "on" at the boundary cannot buy another one.
+    finish_quarter_until: datetime | None = None
 
 
 def effective_cost(slot: Slot, draw_kw: float | None, solar_enabled: bool) -> float:
@@ -315,7 +313,13 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
     whole_runs = params.min_run_minutes > 0 or params.min_off_minutes > 0
     # A running scattered load still finishes its quarter (below), so a met
     # target is no early exit for it.
-    finishing = not whole_runs and params.finish_quarter and params.running_minutes > _EPS
+    w_start = params.window[0].astimezone(UTC)
+    finishing = (
+        not whole_runs
+        and params.running_minutes > _EPS
+        and params.finish_quarter_until is not None
+        and w_start < params.finish_quarter_until
+    )
     if target <= 0 and _mandatory_minutes(params) <= _EPS and not finishing:
         return []
     guaranteed = params.min_service_minutes
@@ -343,7 +347,6 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
     # quarter-hour policy exists to prevent. A sliver at the window's far end is
     # dropped below the dead-band for the same reason (it is days away and
     # replanned long before then).
-    w_start = params.window[0].astimezone(UTC)
     running = params.running_minutes > _EPS
     fresh_start_min = QUANTUM_MINUTES - TAIL_DEADBAND_MINUTES
     candidates = [
@@ -382,14 +385,11 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         picks.append(_Pick(start=start, end=end, cost=cost, source=source))
         acc += QUANTUM_MINUTES if start == w_start else (end - start).total_seconds() / 60.0
 
-    # A run that is on and whose need has just fallen under the dead-band
-    # (delivery measured meanwhile, or the target met) finishes the quarter it
-    # is in: the plan rounded that need up to this quarter, and dropping it
-    # now stopped the run mid-quarter, a run of a few minutes. A larger need
-    # is placed by price as usual, which may still move the run.
-    if running and params.finish_quarter and target < TAIL_DEADBAND_MINUTES - _EPS:
+    # A late timer clips even a brand-new quarter by a few milliseconds.
+    # Only finish the specific quarter bought before delivery caught up.
+    if finishing and target < TAIL_DEADBAND_MINUTES - _EPS:
         for i, (_cost, start, end, _source) in enumerate(pool):
-            if start == w_start and (end - start).total_seconds() / 60.0 < QUANTUM_MINUTES - _EPS:
+            if start == w_start and end == params.finish_quarter_until:
                 take(i)
                 break
 
@@ -426,6 +426,24 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         take(i)
 
     return _merge(picks)
+
+
+def active_quarter_end(slots: list[Slot], periods: list[Period], now: datetime) -> datetime | None:
+    """End of the selected quarter in progress, before boosts are merged in.
+
+    An active period may span many quarters. Use the feed's actual grid,
+    including split hourly slots, and respect a clipped window deadline.
+    """
+    now = now.astimezone(UTC)
+    active = next((p for p in periods if p.start <= now < p.end), None)
+    if active is None:
+        return None
+    for slot in slots:
+        if slot.start <= now < slot.end:
+            for part in _quarter_slots([slot]):
+                if part.start <= now < part.end:
+                    return min(part.end, active.end)
+    return None
 
 
 def _quarter_slots(slots: list[Slot]) -> list[Slot]:

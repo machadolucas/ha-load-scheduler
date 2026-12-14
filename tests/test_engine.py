@@ -198,6 +198,43 @@ def test_hourly_feed_is_bought_in_quarters():
     assert [(p.start, p.end) for p in periods] == [(cheap, cheap + timedelta(minutes=15))]
 
 
+@pytest.mark.parametrize("cap", [None, 0.22])
+def test_satisfied_run_does_not_roll_forward_after_late_wakeups(cap):
+    # A sequence of real quarter prices. The relay has yet to confirm off.
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    slots = make_slots(start, [0.19688, 0.21764, 0.23196, 0.23521, 0.26578, 0.22555])
+    for slot in slots[1:]:
+        for delay in (0, 0.001, 0.12, 2, 300):
+            now = slot.start + timedelta(seconds=delay)
+            params = LoadParams(
+                mode=ScheduleMode.NON_SEQUENTIAL,
+                target_minutes=0,
+                window=(now, slots[-1].end),
+                running_minutes=(now - start).total_seconds() / 60,
+                finish_quarter_until=slots[0].end,
+                cap=cap,
+            )
+            assert engine.compute_plan(slots, params) == []
+
+
+def test_finish_does_not_inherit_the_end_of_a_merged_hour():
+    start = datetime(2026, 1, 1, 0, 7, tzinfo=UTC)
+    slots = make_slots(start, [0.1], slot_minutes=60)
+    params = LoadParams(ScheduleMode.NON_SEQUENTIAL, 60, full_window(slots))
+    periods = engine.compute_plan(slots, params)
+    assert periods[0].minutes == 60
+    now = start + timedelta(minutes=19)
+    end = engine.active_quarter_end(slots, periods, now)
+    assert end == start + timedelta(minutes=30)
+    params.target_minutes = 2
+    params.running_minutes = 19
+    params.window = (now, slots[-1].end)
+    params.finish_quarter_until = end
+    assert engine.compute_plan(slots, params)[0].end == end
+    params.window = (end + timedelta(milliseconds=1), slots[-1].end)
+    assert engine.compute_plan(slots, params) == []
+
+
 def test_fractional_floor_does_not_leave_a_hole_mid_run():
     # 2026-11-17: 0.16 min delivered left a 44.84-min floor before midnight. The
     # floor split the dearest quarter at 14.84 min and its 10-s remainder was
@@ -236,6 +273,15 @@ def test_non_sequential_cap_limits_discretionary():
     periods = engine.plan_non_sequential(slots, params)
     # Only the two slots <= cap (prices 1 and 2) qualify => 30 min, not 45.
     assert total_minutes(periods) == pytest.approx(30)
+
+
+def test_price_ceiling_includes_exact_price_and_exempts_only_the_minimum():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    slots = make_slots(start, [0.22001, 0.30, 0.22, 0.35, 0.38, 0.40])
+    params = LoadParams(ScheduleMode.NON_SEQUENTIAL, 240, full_window(slots), cap=0.22)
+    assert total_minutes(engine.compute_plan(slots, params)) == 15
+    params.min_service_minutes = 60
+    assert total_minutes(engine.compute_plan(slots, params)) == 60
 
 
 def test_min_service_overrides_cap_even_at_zero_target():
@@ -1108,6 +1154,7 @@ def _replay(slots, make_params, minutes, *, on_at_start=False, delivered_lag=Non
     # ``on_at_start``: switched on (externally) a minute before the replay.
     on, on_since, off_since = on_at_start, -1 if on_at_start else None, None
     runs: list[tuple[int, int]] = []
+    quarter_end = None
     for k in range(minutes):
         delivered = 0.0
         if delivered_lag is not None:
@@ -1121,7 +1168,9 @@ def _replay(slots, make_params, minutes, *, on_at_start=False, delivered_lag=Non
             running=float(k - on_since) if on else 0.0,
             stopped=float(k - off_since) if not on and off_since is not None else None,
         )
+        params.finish_quarter_until = quarter_end
         plan = engine.compute_plan(slots, params)
+        quarter_end = engine.active_quarter_end(slots, plan, now)
         want = any(p.start <= now < p.end for p in plan)
         if want and not on:
             on, on_since = True, k
@@ -1210,11 +1259,11 @@ def test_replay_non_sequential_never_makes_a_run_shorter_than_a_quarter():
             window=(now, slots[-1].end),
             running_minutes=running,
             stopped_minutes=stopped,
-            finish_quarter=True,
         )
 
     runs = _replay(slots, make, 12 * 60, delivered_lag=2)
     assert runs
+    assert 95 <= sum(b - a for a, b in runs) < 115
     assert all(a % 15 == 0 and b % 15 == 0 and b - a >= 15 for a, b in runs), runs
 
 

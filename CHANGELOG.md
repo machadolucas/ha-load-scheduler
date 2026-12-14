@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.2 — 2026-12-14
+
+- Fixed a regression that could keep a scattered load running for hours
+  after it met its target, even above its price cap. A slightly late timer
+  can no longer turn a completed quarter into a new one.
+- Live sensor updates and period timers now share the same end-of-run check.
+  A run that continues across a price change no longer receives a premature
+  off command while the new plan is being calculated.
+
 ## 0.20.1 — 2026-11-17
 
 - After a Home Assistant restart (or an integration reload), a price entity that

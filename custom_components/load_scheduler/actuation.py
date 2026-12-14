@@ -55,6 +55,7 @@ short-cycle a compressor.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 
@@ -169,7 +170,8 @@ class LoadActuator:
         self._reconciling = False
         self._reconcile_again = False
         self._unsub_boundary = None
-        self._next_boundary: datetime | None = None
+        self._boundary_refresh_pending = False
+        self._checked_through: datetime | None = None
         self._unsubs: list = []
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -774,6 +776,12 @@ class LoadActuator:
                         continue  # removed while an earlier load was awaited
                     cfg = self._coordinator.load_config(sid)
                     desired = self._desired_on(sid, cfg)
+                    # A live price/net event can run before the end timer, or
+                    # while the recorder is still measuring delivery. Gate
+                    # scheduled offs here, wherever the reconcile came from.
+                    waiting = self._refresh_if_ended(sid)
+                    if waiting and desired is False and sid not in self._stop_requested:
+                        continue
                     if desired is None:
                         continue
                     await self._apply(sid, cfg, desired)
@@ -893,7 +901,6 @@ class LoadActuator:
             self._unsub_boundary()
             self._unsub_boundary = None
         bounds = self._boundaries_after(dt_util.utcnow())
-        self._next_boundary = min(bounds) if bounds else None
         if bounds:
             self._unsub_boundary = async_track_point_in_time(
                 self._hass, self._boundary_fired, min(bounds)
@@ -902,22 +909,36 @@ class LoadActuator:
     @callback
     def _boundary_fired(self, _now) -> None:
         self._unsub_boundary = None
-        fired, self._next_boundary = self._next_boundary, None
-        if fired is not None and any(
-            p.end == fired for plan in (self._coordinator.data or {}).values() for p in plan.periods
+        self._evaluate("boundary")
+        self._schedule_next_boundary()
+
+    def _refresh_if_ended(self, sid: str) -> bool:
+        """Share one refresh across all events and loads at a period end."""
+        plan = (self._coordinator.data or {}).get(sid)
+        now = dt_util.utcnow()
+        if plan is None or not any(
+            p.end <= now and (self._checked_through is None or p.end > self._checked_through)
+            for p in plan.periods
         ):
-            # A period ends here. Replan before acting on it: a plan a few
-            # minutes old can end a run that the plan made now would continue
-            # (delivery measured since, a slot that just became the cheapest),
-            # and acting first switched the load off until the next tick put it
-            # back on — a 40-second off/on click mid-run.
+            return False
+        if not self._boundary_refresh_pending:
+            self._boundary_refresh_pending = True
             self._coordinator.config_entry.async_create_task(
                 self._hass, self._refresh_then_evaluate(), "ls_boundary_refresh"
             )
-        else:
-            self._evaluate("boundary")
-        self._schedule_next_boundary()
+        return True
 
     async def _refresh_then_evaluate(self) -> None:
-        await self._coordinator.async_refresh()
-        self._evaluate("boundary")
+        started = dt_util.utcnow()
+        try:
+            # A stalled recorder must not leave the expired run on indefinitely.
+            async with asyncio.timeout(30):
+                await self._coordinator.async_refresh()
+        except TimeoutError:
+            _LOGGER.warning("Period-end refresh timed out, using the last schedule")
+        finally:
+            # HA retains the old plan on refresh failure. Let its expired run
+            # stop instead of retrying the same boundary in a tight loop.
+            self._checked_through = started
+            self._boundary_refresh_pending = False
+        self._evaluate("boundary refresh")

@@ -53,6 +53,7 @@ async def test_unavailable_price_entity_is_allowed(hass: HomeAssistant) -> None:
         result["flow_id"], {"name": "Hub", "buy_price_entity": "sensor.not_yet"}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
 
 
 async def test_hub_reconfigure_updates_sources(hass: HomeAssistant) -> None:
@@ -119,6 +120,10 @@ async def test_load_flow_accepts_negative_keep_on_buy_price(hass: HomeAssistant)
         result["flow_id"], _load("Heater", keep_on_price=-0.025)
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
+    # Creating a load triggers a hub reload. Teardown must not race the
+    # replacement coordinator registering its periodic timer.
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
     subentry_id = next(iter(entry.subentries))
     assert entry.subentries[subentry_id].data["keep_on_price"] == -0.025
 
@@ -271,3 +276,5 @@ async def test_subentry_kwh_target_requires_a_draw(hass: HomeAssistant) -> None:
         result["flow_id"], _load("EV", target_type="kwh", draw_kw=11)
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
