@@ -4,13 +4,28 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
 
 from custom_components.load_scheduler.const import DOMAIN, SUBENTRY_TYPE_LOAD
-from custom_components.load_scheduler.coordinator import _on_minutes, _state_on
+from custom_components.load_scheduler.coordinator import (
+    DeliveryTarget,
+    _measure_delivery,
+    _state_on,
+)
+
+
+def _on_minutes(states, start, end, threshold):
+    target = DeliveryTarget(
+        "sensor.feedback" if threshold is not None else None,
+        "switch.test",
+        threshold or 0,
+        "W",
+        True,
+    )
+    fb, relay = (states, []) if threshold is not None else ([], states)
+    return _measure_delivery(fb, relay, start, end, target)[0]
 
 
 class _FakeState:
@@ -123,7 +138,9 @@ async def test_delivered_targets_dead_feedback_falls_back_to_controlled(
     subentry_id = next(iter(entry.subentries))
     coordinator = entry.runtime_data
     targets = coordinator._delivered_targets()
-    assert targets == [(subentry_id, "switch.heater", None)]
+    target = targets[subentry_id]
+    assert target.relay == "switch.heater" and not target.live
+    assert target.feedback == "sensor.heater_power"  # still preserve historical readings
 
 
 async def test_delivered_targets_live_feedback_used_directly(hass: HomeAssistant) -> None:
@@ -150,7 +167,9 @@ async def test_delivered_targets_live_feedback_used_directly(hass: HomeAssistant
     subentry_id = next(iter(entry.subentries))
     coordinator = entry.runtime_data
     targets = coordinator._delivered_targets()
-    assert targets == [(subentry_id, "sensor.heater_power", 50)]
+    assert targets[subentry_id] == DeliveryTarget(
+        "sensor.heater_power", "switch.heater", 50, None, True
+    )
 
 
 async def test_delivered_targets_scale_threshold_to_a_kw_feedback_sensor(
@@ -177,6 +196,68 @@ async def test_delivered_targets_scale_threshold_to_a_kw_feedback_sensor(
     await hass.async_block_till_done()
 
     subentry_id = next(iter(entry.subentries))
-    [(sid, entity, threshold)] = entry.runtime_data._delivered_targets()
-    assert (sid, entity) == (subentry_id, "sensor.heater_power")
-    assert threshold == pytest.approx(0.05)
+    target = entry.runtime_data._delivered_targets()[subentry_id]
+    start = datetime(2026, 6, 16, tzinfo=UTC)
+    rows = [_FakeState("0.04", start), _FakeState("0.05", start + timedelta(minutes=10))]
+    assert _measure_delivery(rows, [], start, start + timedelta(hours=1), target) == (
+        50,
+        "feedback",
+        False,
+    )
+
+
+def test_power_history_outweighs_relay_even_before_feedback_restores():
+    start = datetime(2026, 6, 16, tzinfo=UTC)
+
+    def row(value, minutes):
+        return _FakeState(value, start + timedelta(minutes=minutes))
+
+    target = DeliveryTarget("sensor.power", "switch.test", 50, "W", False)
+    relay = [row("on", -20), row("off", 35)]
+    feedback = [row("200", -5), row("0", 10), row("unavailable", 30), row("200", 45)]
+    # 10 known minutes + 5 relay minutes during the gap + 15 known minutes.
+    end = start + timedelta(hours=1)
+    assert _measure_delivery(feedback, relay, start, end, target) == (30, "mixed", True)
+    assert _measure_delivery([], relay, start, end, target) == (35, "relay", True)
+    assert _measure_delivery(feedback[:2], relay, start, end, target) == (10, "feedback", True)
+
+
+async def test_restore_remeasures_once_and_ordinary_samples_do_not(hass, freezer):
+    from unittest.mock import patch
+
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    hass.states.async_set("sensor.prices", "ok", {"data_today": []})
+    entry = _hub_entry(
+        hass,
+        {
+            "name": "Test",
+            "mode": "non_sequential",
+            "target_minutes": 0,
+            "controlled_entity": "switch.heater",
+            "feedback_entity": "sensor.power",
+        },
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coord = entry.runtime_data
+    sid = next(iter(entry.subentries))
+    coord._delivered_at = dt_util.utcnow()
+
+    async def remeasure():
+        coord._delivered_today = {sid: 15}
+        coord._delivery_status[sid] = ("feedback", False)
+        coord._delivered_at = dt_util.utcnow()
+
+    with patch.object(coord, "async_refresh_delivered", side_effect=remeasure) as measure:
+        for i in range(2):
+            hass.states.async_set("sensor.power", str(i))
+            await hass.async_block_till_done()
+            freezer.tick(timedelta(seconds=4))
+            async_fire_time_changed(hass, dt_util.utcnow())
+            await hass.async_block_till_done()
+        measure.assert_awaited_once()
+        assert coord.data[sid].delivered_minutes == 15
+        assert coord.data[sid].delivery_source == "feedback"
+        assert not coord.data[sid].delivery_provisional

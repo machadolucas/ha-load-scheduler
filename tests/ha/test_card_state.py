@@ -28,6 +28,84 @@ def _prices() -> dict:
     }
 
 
+async def test_effective_rule_updates_without_replanning_and_tracks_unknown_relay(hass):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    hass.states.async_set("sensor.prices", "ok", _prices())
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="sensor.prices",
+        data={"name": "Hub", "buy_price_entity": "sensor.prices", "decision_history": True},
+        subentries_data=[
+            ConfigSubentryData(
+                subentry_type=SUBENTRY_TYPE_LOAD,
+                title="Heater",
+                unique_id=None,
+                data={
+                    "name": "Heater",
+                    "mode": "non_sequential",
+                    "target_minutes": 0,
+                    "controlled_entity": "switch.heater",
+                    "temp_entity": "sensor.room",
+                    "temp_min": 18,
+                    "keep_on_price": 0.11,
+                },
+            )
+        ],
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hub = entry.runtime_data
+    sid = next(iter(entry.subentries))
+    registry = er.async_get(hass)
+    sensor = registry.async_get_entity_id("sensor", DOMAIN, f"{sid}_schedule")
+    binary = registry.async_get_entity_id("binary_sensor", DOMAIN, f"{sid}_running")
+
+    def attrs():
+        return hass.states.get(sensor).attributes
+
+    assert attrs()["decision_rule"] == "keep_on_price"
+    assert attrs()["decision_until"] and attrs()["requested_state"] == "on"
+    assert attrs()["observed_state"] == "unknown" and attrs()["active"] is None
+    assert hass.states.get(binary).state == "unknown"
+    assert not on and not off
+    await hub.async_set_enabled(sid, False)
+    await hub.async_boost(sid, 15)
+    await hass.async_block_till_done()
+    assert attrs()["decision_rule"] == "boost"
+    assert not attrs()["enabled"] and attrs()["status"] == "ok"
+    assert attrs()["decision_until"] == hub.runtime[sid].boost_until.isoformat()
+    hass.states.async_set("switch.heater", "off")
+    await hass.async_block_till_done()
+    assert attrs()["observed_state"] == "off" and attrs()["pending_command"] == "on"
+    hass.states.async_set("switch.heater", "on")
+    await hass.async_block_till_done()
+    assert attrs()["observed_state"] == "on" and attrs()["pending_command"] is None
+    for i in range(24):
+        hass.states.async_set("sensor.room", "19" if i % 2 else "17")
+        await hass.async_block_till_done()
+        assert attrs()["decision_rule"] == ("boost" if i % 2 else "temperature")
+    history = hub.actuator.diagnostics(sid)["decision_history"]
+    assert len(history) == 20
+    assert all(
+        a["decision_rule"] != b["decision_rule"] for a, b in zip(history, history[1:], strict=False)
+    )
+    await hub.async_stop_boost(sid)
+    await hass.async_block_till_done()
+    assert off and attrs()["decision_rule"] == "stop"
+    assert attrs()["pending_command"] == attrs()["requested_state"] == "off"
+    assert attrs()["observed_state"] == "on"
+    hass.states.async_set("switch.heater", "off")
+    await hass.async_block_till_done()
+    assert attrs()["decision_rule"] == "manual_hold" and attrs()["decision_until"]
+    assert attrs()["requested_state"] is None and attrs()["pending_command"] is None
+    hass.states.async_set("switch.heater", "unavailable")
+    await hass.async_block_till_done()
+    assert attrs()["observed_state"] == "unknown" and attrs()["active"] is None
+    assert hass.states.get(binary).state == "unknown"
+
+
 async def test_schedule_sensor_active_and_heating(hass: HomeAssistant) -> None:
     async_mock_service(hass, "homeassistant", "turn_on")
     async_mock_service(hass, "homeassistant", "turn_off")

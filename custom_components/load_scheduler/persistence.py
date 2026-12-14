@@ -20,6 +20,7 @@ class RuntimeStore:
     """Thin wrapper over ``Store`` keyed per hub config entry."""
 
     def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+        self._closed = False
         self._store: Store[dict] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}")
 
     async def async_load(self) -> dict:
@@ -29,4 +30,13 @@ class RuntimeStore:
     @callback
     def async_schedule_save(self, snapshot: Callable[[], dict]) -> None:
         """Debounced save; ``snapshot`` is called when the write actually fires."""
-        self._store.async_delay_save(snapshot, SAVE_DELAY)
+        if not self._closed:
+            self._store.async_delay_save(snapshot, SAVE_DELAY)
+
+    async def async_remove(self) -> None:
+        await self._store.async_remove()
+
+    async def async_close(self, snapshot: Callable[[], dict]) -> None:
+        """Serialize with any in-flight write before the next Store reads."""
+        self._closed = True
+        await self._store.async_save(snapshot())

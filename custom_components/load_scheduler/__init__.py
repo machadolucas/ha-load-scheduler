@@ -35,6 +35,13 @@ from .const import (
     SERVICE_CANCEL_BOOST,
 )
 from .coordinator import LoadSchedulerConfigEntry, LoadSchedulerCoordinator
+from .persistence import RuntimeStore
+from .relay_binding import (
+    actuating_relay,
+    async_listen_for_relay_renames,
+    async_release_relay,
+    async_update_relay_conflict_issue,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _CARD_FILE = "load-scheduler-card.js"
@@ -270,15 +277,9 @@ async def _async_boost_service(call: ServiceCall) -> None:
 
 async def _async_adjust_boost_service(call: ServiceCall) -> dict[str, object]:
     """Adjust each targeted active boost by the signed minute delta."""
-    updated_at = dt_util.utcnow().isoformat()
-    minutes = call.data[ATTR_MINUTES]
-    result: dict[str, str | None] = {}
-    # Resolve all targets before changing any, matching the existing boost
-    # action's all-target validation and deduplication behavior.
-    loads = _targeted_loads(call.hass, call)
-    for coordinator, subentry_id in loads:
-        result[subentry_id] = await coordinator.async_adjust_boost(subentry_id, minutes)
-    return {"boost_until": result, "updated_at": updated_at}
+    return await LoadSchedulerCoordinator.async_adjust_boosts(
+        _targeted_loads(call.hass, call), call.data[ATTR_MINUTES]
+    )
 
 
 async def _async_cancel_boost_service(call: ServiceCall) -> dict[str, object]:
@@ -348,6 +349,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntry
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    async_listen_for_relay_renames(hass, entry)
+    async_update_relay_conflict_issue(hass)
     if set(entry.subentries) != loads_at_start:
         # A load was added/removed mid-setup, before the listener existed:
         # reload once so its entities are created (or torn down).
@@ -357,9 +360,41 @@ async def async_setup_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntry
 
 async def async_unload_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntry) -> bool:
     """Unload the hub config entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    coordinator = entry.runtime_data
+    coordinator.actuator.async_shutdown()
+    # HA removes subentries before notifying us. Only the outgoing coordinator
+    # still knows which relay a removed load actually owned.
+    for sid, (entity, registry_id) in list(coordinator.bindings.items()):
+        sub = entry.subentries.get(sid)
+        new = actuating_relay(sub.data) if sub else None
+        registered = er.async_get(hass).async_get(new) if new else None
+        if not entity or entity == new or (registered and registered.id == registry_id):
+            continue
+        if coordinator.runtime[sid].driven:
+            await async_release_relay(hass, entity, registry_id, (entry.entry_id, sid))
+    await coordinator.async_close()
+    return True
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntry) -> None:
     """Reload on options/subentry changes (picks up added/removed loads)."""
+    async_update_relay_conflict_issue(hass)
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntry) -> None:
+    """Remove only runs that are still demonstrably ours after hub unload."""
+    store = RuntimeStore(hass, entry.entry_id)
+    for sid, saved in (await store.async_load()).items():
+        if saved.get("driven") and (entity := saved.get("controlled_entity")):
+            await async_release_relay(
+                hass,
+                entity,
+                saved.get("registry_id"),
+                (entry.entry_id, sid),
+                last_change=saved.get("relay_changed", ""),
+            )
+    await store.async_remove()
+    async_update_relay_conflict_issue(hass)

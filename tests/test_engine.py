@@ -897,6 +897,157 @@ def test_sequential_respects_the_cap():
     assert engine.compute_plan(slots, params) == []
 
 
+def test_sequential_mid_slot_start_is_opt_in():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    slots = make_slots(start, [0.30, 0.02])
+    params = LoadParams(ScheduleMode.SEQUENTIAL, 20, full_window(slots), cap=0.10)
+
+    assert engine.compute_plan(slots, params) == []
+
+    params.allow_mid_slot_start = True
+    periods = engine.compute_plan(slots, params)
+    assert [(p.start, p.end, p.avg_cost) for p in periods] == [
+        (start + timedelta(minutes=10), slots[-1].end, pytest.approx(0.09)),
+    ]
+
+
+def test_sequential_mid_slot_start_can_end_at_a_clipped_deadline():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    slots = make_slots(start, [0.30, 0.02])
+    deadline = start + timedelta(minutes=25)
+    params = LoadParams(
+        ScheduleMode.SEQUENTIAL,
+        20,
+        (start, deadline),
+        cap=0.18,
+        allowed_starts=frozenset(s.start for s in slots),
+        allow_mid_slot_start=True,
+    )
+
+    assert [(p.start, p.end) for p in engine.compute_plan(slots, params)] == [
+        (start + timedelta(minutes=5), deadline)
+    ]
+
+
+def test_sequential_pricing_cuts_do_not_enable_additional_default_starts():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    # The half-hourly tariff was split at 15-minute solar boundaries.
+    slots = make_slots(start, [0.30, 0.02, 0.30, 0.02])
+    params = LoadParams(
+        ScheduleMode.SEQUENTIAL,
+        15,
+        full_window(slots),
+        cap=0.10,
+        allowed_starts=frozenset((slots[0].start, slots[2].start)),
+    )
+
+    assert engine.compute_plan(slots, params) == []
+
+    # Opening the window mid-tariff remains a legal start.
+    params.window = slots[1].start, slots[-1].end
+    assert [(p.start, p.end) for p in engine.compute_plan(slots, params)] == [
+        (slots[1].start, slots[1].end)
+    ]
+
+
+def test_sequential_maximises_cycle_count_before_price():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    slots = make_slots(start, [0.40, 0.0, 0.0, 0.20, 0.20])
+    params = LoadParams(
+        ScheduleMode.SEQUENTIAL,
+        60,
+        full_window(slots),
+        cap=0.30,
+        run_minutes=30,
+        runs_per_day=2,
+        min_separation_minutes=15,
+    )
+
+    # The free middle block leaves no space for a second run.
+    assert [(p.start, p.end) for p in engine.compute_plan(slots, params)] == [
+        (slots[0].start, slots[1].end),
+        (slots[3].start, slots[4].end),
+    ]
+
+
+def test_sequential_can_restart_at_both_guard_boundaries_inside_a_tariff():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    slots = make_slots(start, [0.05, 0.05], slot_minutes=60)
+    params = LoadParams(
+        ScheduleMode.SEQUENTIAL,
+        34,
+        full_window(slots),
+        cap=0.10,
+        run_minutes=17,
+        runs_per_day=2,
+        min_off_minutes=13,
+        stopped_minutes=3,
+        allowed_starts=frozenset(s.start for s in slots),
+    )
+    periods = engine.compute_plan(slots, params)
+
+    assert [(p.start, p.end) for p in periods] == [
+        (start + timedelta(minutes=10), start + timedelta(minutes=27)),
+        (start + timedelta(minutes=40), start + timedelta(minutes=57)),
+    ]
+
+
+def test_sequential_prefers_today_even_when_a_cheaper_cycle_is_under_cap_tomorrow():
+    start = datetime(2026, 1, 1, 23, 30, tzinfo=UTC)
+    slots = make_slots(start, [0.30, 0.30, 0.01, 0.01])
+    midnight = slots[1].end
+    params = LoadParams(
+        ScheduleMode.SEQUENTIAL,
+        30,
+        full_window(slots),
+        cap=0.35,
+        min_service_minutes=30,
+        min_service_by=midnight,
+    )
+
+    assert [(p.start, p.end) for p in engine.compute_plan(slots, params)] == [(start, midnight)]
+
+
+@pytest.mark.parametrize(("tail", "expected"), [(0.08, 30), (0.12, 15)])
+def test_sequential_exempts_only_floor_when_the_full_cycle_cannot_meet_cap(tail, expected):
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    slots = make_slots(start, [0.40, tail])
+    params = LoadParams(
+        ScheduleMode.SEQUENTIAL,
+        30,
+        full_window(slots),
+        cap=0.10,
+        min_service_minutes=15,
+    )
+
+    assert total_minutes(engine.compute_plan(slots, params)) == pytest.approx(expected)
+
+
+def test_sequential_full_forecast_fits_ten_cycles_with_separation_and_floor():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    slots = make_slots(start, [0.05 + (i % 31) / 1000 for i in range(3 * 96)])
+    params = LoadParams(
+        ScheduleMode.SEQUENTIAL,
+        503.5,
+        full_window(slots),
+        cap=0.10,
+        run_minutes=51.6,
+        runs_per_day=10,
+        min_separation_minutes=11.2,
+        allow_mid_slot_start=True,
+        min_service_minutes=285,
+        min_service_by=start + timedelta(days=1),
+    )
+    periods = engine.compute_plan(slots, params)
+
+    assert len(periods) == 10
+    assert total_minutes(periods) == pytest.approx(503.5)
+    assert all(
+        following.start - previous.end >= timedelta(minutes=11.2)
+        for previous, following in zip(periods, periods[1:], strict=False)
+    )
+
+
 def test_sequential_floor_is_cap_exempt_but_only_the_floor():
     # No cap-compliant 30-min block: only the 15-min floor runs, and before the
     # accounting-day boundary even though the post-midnight slots are cheaper.

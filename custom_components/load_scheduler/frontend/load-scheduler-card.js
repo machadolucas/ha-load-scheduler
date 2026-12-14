@@ -20,14 +20,38 @@
  * YAML, and both auto-discover the integration's `…_schedule` sensors when
  * `entities` is omitted.
  *
- * Dot colour: orange = actually heating (element drawing power), light yellow =
- * powered but idle (on, element satisfied), grey = off.
+ * Status colours distinguish confirmed heating, idle, on, off, and unknown.
  */
 
 const SOURCE_ICON = { solar: "☀", grid: "⚡", mixed: "☀⚡" };
-// The dot's tiny label maps the dot colour to a word: actually drawing power →
-// "on", powered-but-satisfied → "idle", off → "off".
-const DOT_LABEL = { heating: "on", idle: "idle", off: "off" };
+const DOT_LABEL = { heating: "Heating", idle: "Powered, idle", on: "On", off: "Off", unknown: "Relay state unknown" };
+const DECISION_LABEL = {
+  informational: "Informational",
+  relay_conflict: "Relay conflict",
+  stop: "Stop requested",
+  manual_hold: "Manual hold",
+  temperature: "Temperature protection",
+  keep_on_price: "Low buy price",
+  awaiting_prices: "Waiting for prices",
+  no_plan: "No usable plan",
+  boost: "Boost",
+  schedule: "Scheduled run",
+  failsafe: "Failsafe run",
+  divert: "Solar diversion",
+  disabled: "Scheduling disabled",
+  idle: "Idle",
+  external: "External run",
+  refreshing: "Refreshing schedule",
+};
+const DELIVERY_LABEL = {
+  feedback: "Load feedback",
+  relay: "Relay history",
+  mixed: "Load feedback and relay history",
+  sensor: "Delivery sensor",
+  last_known: "Last known reading",
+  none: "No measurement configured",
+  unavailable: "Source unavailable",
+};
 // Inline power glyph for the round on/off toggle (no icon-font dependency).
 const POWER_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" ' +
@@ -83,11 +107,47 @@ function fmtClock(iso) {
   return sameDay ? time : `${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
 }
 
-// Dot class shared by both cards: orange heating, yellow idle, grey off.
+function observedRelay(a) {
+  if (a.observed_state !== undefined) {
+    const state = a.observed_state;
+    return state === null || state === "on" || state === "off" ? state : "unknown";
+  }
+  // Old schedule sensors only had the active flag.
+  if (!a.config?.controlled_entity) return null;
+  if (a.active === true) return "on";
+  return a.active === false ? "off" : "unknown";
+}
+
 function dotClass(a) {
+  const relay = observedRelay(a);
+  if (relay !== "on") return relay;
   if (a.heating === true) return "heating";
-  if (a.active === true) return a.heating === false ? "idle" : "heating";
-  return "off";
+  return a.heating === false ? "idle" : "on";
+}
+
+function statusDot(a) {
+  const dc = dotClass(a);
+  if (!dc) return "";
+  const label = DOT_LABEL[dc];
+  return `<span class="dot ${dc}" role="img" aria-label="${label}" title="${label}"></span>`;
+}
+
+function decisionLabel(a) {
+  return Object.hasOwn(DECISION_LABEL, a.decision_rule) ? DECISION_LABEL[a.decision_rule] : "";
+}
+
+function decisionFacts(a) {
+  if (!decisionLabel(a)) return "";
+  const relay = observedRelay(a);
+  const requested = a.requested_state;
+  const command = a.pending_command;
+  const facts = [];
+  if (requested === "on" || requested === "off") facts.push(`Requested ${requested}`);
+  else if (relay !== null) facts.push("No relay change requested");
+  if (relay !== null) facts.push(`Relay ${relay}`);
+  if (command === "on" || command === "off") facts.push(`${command === "on" ? "On" : "Off"} command pending`);
+  if (Number.isFinite(Date.parse(a.decision_until))) facts.push(`Until ${fmtClock(a.decision_until)}`);
+  return facts.join(" · ");
 }
 
 // Only ever used inside HTML templates, so an unknown currency code (config
@@ -531,8 +591,9 @@ const CARD_CSS = `
   .toggle.idle { background: #ffe082; border-color: #ffe082; color: #333; }
   .toggle.on { background: var(--success-color, #4caf50);
           border-color: var(--success-color, #4caf50); color: #fff; }
-  .toggle:hover { border-color: var(--primary-color); }
-  .toggle:active { transform: scale(0.92); }
+  .toggle:not(.unknown):hover { border-color: var(--primary-color); }
+  .toggle:not(.unknown):active { transform: scale(0.92); }
+  .toggle.unknown { cursor: default; border-style: dashed; }
   .tile .line { display: flex; justify-content: space-between; gap: 8px; font-size: 0.76em;
           line-height: 1.32; min-width: 0; }
   .tile .line .lk { color: var(--secondary-text-color); }
@@ -605,6 +666,8 @@ const CARD_CSS = `
   .tl .seg.idle { background: #ffe082; }
   .tl .seg.on { background: var(--success-color, #4caf50); }
   .tl .seg.off { background: transparent; }
+  .tl .seg.unknown { background: repeating-linear-gradient(135deg, transparent 0 3px,
+          var(--disabled-text-color, #888) 3px 4px); }
   .tlcap { display: flex; justify-content: space-between; font-size: 0.66em;
           color: var(--secondary-text-color); margin-top: 2px; }
   .tlload { font-size: 0.78em; color: var(--secondary-text-color); margin-top: 7px; }
@@ -782,8 +845,11 @@ class LoadSchedulerCard extends HTMLElement {
     const selected = this._selected === entityId;
 
     let toggle = "";
-    if (!informational) {
-      const on = a.active === true;
+    if (!informational && (dc === "unknown" || dc === null)) {
+      toggle = `<span class="toggle unknown" role="img" aria-label="${DOT_LABEL.unknown}"
+        title="${DOT_LABEL.unknown}">${POWER_SVG}</span>`;
+    } else if (!informational) {
+      const on = observedRelay(a) === "on";
       toggle =
         `<span class="toggle ${dc}" data-action="toggle" ` +
         `data-entity="${esc(controlled)}" data-on="${on}" role="button" ` +
@@ -805,9 +871,10 @@ class LoadSchedulerCard extends HTMLElement {
           entityId,
           a,
         )}</span></div>` +
-        `<div class="line"><span class="lk">Today</span><span class="lv">${fmtDuration(
-          a.delivered_minutes || 0,
-        )}</span></div>`;
+        `<div class="line"><span class="lk">Today</span><span class="lv">${a.delivery_source === "unavailable"
+          ? "—" : fmtDuration(a.delivered_minutes || 0)}</span></div>`;
+      const summary = [decisionLabel(a), dc === "unknown" ? "Relay unknown" : ""].filter(Boolean).join(" · ");
+      if (summary) body += `<div class="line"><span class="lv wrap muted">${esc(summary)}</span></div>`;
     }
 
     return `<ha-card class="tile${
@@ -855,6 +922,10 @@ class LoadSchedulerCard extends HTMLElement {
       if (a.scheduled_minutes) tot.push(`${fmtDuration(a.scheduled_minutes)} total`);
       if (a.est_cost) tot.push(`est ${sym}${a.est_cost.toFixed(2)}`);
       if (tot.length) main += `<div class="prow tot">${tot.join(" · ")}</div>`;
+      const facts = decisionFacts(a);
+      if (facts) {
+        main = `<div class="prow"><strong>${esc(decisionLabel(a))}</strong> · ${esc(facts)}</div>${main}`;
+      }
     }
     // Keep boost controls beside the schedule where there is room, otherwise
     // let them wrap intact below it.
@@ -1010,11 +1081,8 @@ class LoadSchedulerCard extends HTMLElement {
     return out;
   }
 
-  // Merge the controlled (on/off) and feedback (power, or on/off for a
-  // binary_sensor) step-functions into off / idle / heating (or plain on/off
-  // for a basic switch) segments. A dead feedback sample (unavailable/unknown/
-  // not-yet-sampled) degrades to the no-feedback assumption below — heating —
-  // rather than painting the whole bar idle.
+  // Merge relay and feedback history. The relay can be on without enough
+  // evidence to tell if the load was heating or idle.
   _buildSegments(start, end, ctrl, fb, info) {
     const times = new Set([start]);
     for (const e of ctrl) if (e.t > start && e.t < end) times.add(e.t);
@@ -1040,22 +1108,16 @@ class LoadSchedulerCard extends HTMLElement {
       const t0 = sorted[i];
       const t1 = sorted[i + 1];
       if (t1 <= t0) continue;
-      const on = ctrlAt(t0) === "on";
-      let status;
-      if (!on) status = "off";
-      else if (info.mode === "basic") status = "on";
-      else if (fb) {
+      const relay = ctrlAt(t0);
+      let status = relay === "on" || relay === "off" ? relay : "unknown";
+      if (relay === "on" && info.mode === "scheduler" && fbAt) {
         const v = fbAt(t0);
         const p = parseFloat(v);
-        if (!isNaN(p)) {
+        if (Number.isFinite(p)) {
           status = powerToWatts(p, info.feedbackUnit) >= info.idleW ? "heating" : "idle";
-        }
-        else if (v === "on" || v === "heating") status = "heating";
+        } else if (v === "on" || v === "heating") status = "heating";
         else if (v === "off") status = "idle";
-        // Dead feedback (unavailable/unknown/no sample yet) degrades to the
-        // no-feedback assumption — switch on ⇒ heating — never all-idle.
-        else status = "heating";
-      } else status = "heating";
+      }
       const last = segs[segs.length - 1];
       if (last && last.status === status) last.end = t1;
       else segs.push({ start: t0, end: t1, status });
@@ -1203,6 +1265,12 @@ class LoadSchedulerCard extends HTMLElement {
           st.state,
           a.active,
           a.heating,
+          a.decision_rule,
+          a.decision_until,
+          a.requested_state,
+          a.observed_state,
+          a.pending_command,
+          a.delivery_source,
           a.running,
           a.friendly_name,
           a.target_minutes,
@@ -1283,14 +1351,16 @@ class LoadSchedulerCard extends HTMLElement {
  * ------------------------------------------------------------------ */
 
 function whenText(st, a) {
-  if (a.status && a.status !== "ok" && a.status !== "disabled") return a.status;
-  if (a.enabled === false) return "disabled";
-  if (a.boost_until) return "boosting";
-  if (a.running) return "now";
-  if (st.state && st.state !== "unknown" && st.state !== "unavailable") {
-    return fmtRelative(st.state);
+  const label = decisionLabel(a);
+  if (label && a.decision_rule !== "idle" && a.decision_rule !== "informational") return label;
+  if (!label) {
+    if (Date.parse(a.boost_until) > Date.now()) return "Boost";
+    if (a.status && a.status !== "ok" && a.status !== "disabled") return a.status;
+    if (a.enabled === false) return "disabled";
+    if (a.running) return "now";
   }
-  return "idle";
+  if (Number.isFinite(Date.parse(st.state))) return fmtRelative(st.state);
+  return label || "idle";
 }
 
 function kvGrid(pairs) {
@@ -1311,9 +1381,11 @@ function fmtConfigWindow(c) {
 
 function targetsHtml(a, sym) {
   const c = a.config || {};
+  const delivery = Object.hasOwn(DELIVERY_LABEL, a.delivery_source) ? DELIVERY_LABEL[a.delivery_source] : null;
   const pairs = [
     ["Target", fmtDuration(a.target_minutes)],
-    ["Done today", fmtDuration(a.delivered_minutes)],
+    ["Done today", a.delivery_source === "unavailable" ? "—" : fmtDuration(a.delivered_minutes)],
+    ["Measurement", delivery && (a.delivery_provisional ? `${delivery} · provisional` : delivery)],
     ["Remaining", fmtDuration(a.remaining_minutes)],
   ];
   if (c.min_service_minutes) {
@@ -1341,7 +1413,7 @@ function configHtml(a) {
     ["Runs/day", e(c.runs_per_day)],
   ];
   if (c.draw_kw) pairs.push(["Draw", `${esc(c.draw_kw)} kW`]);
-  if (c.coexist) pairs.push(["Top-up", "never forced off"]);
+  if (c.coexist) pairs.push(["Top-up", "Leaves externally started runs on"]);
   if (c.temp_entity) pairs.push(["Temp floor", `≥ ${esc(c.temp_min)}°`]);
   const wires = [
     c.controlled_entity && `controls ${esc(c.controlled_entity)}`,
@@ -1384,7 +1456,10 @@ function priceText(sym, v) {
 function rationaleText(a, sym) {
   const r = a.rationale;
   const c = a.config || {};
-  if (a.enabled && c.mode !== "informational" && c.controlled_entity &&
+  if (a.decision_rule === "keep_on_price" && c.keep_on_price != null && a.current_buy_price != null) {
+    return `The buy price (${priceText(sym, a.current_buy_price)}) is at or below your keep-on threshold (${priceText(sym, c.keep_on_price)}).`;
+  }
+  if (!decisionLabel(a) && a.enabled && c.mode !== "informational" && c.controlled_entity &&
       c.keep_on_price != null && a.current_buy_price != null &&
       a.current_buy_price <= c.keep_on_price) {
     return `The current buy price (${priceText(sym, a.current_buy_price)}) is at or below your keep-on threshold (${priceText(sym, c.keep_on_price)}). This keeps the load powered regardless of its schedule or daily target; manual overrides still take precedence. Its own thermostat can remain idle.`;
@@ -1392,14 +1467,14 @@ function rationaleText(a, sym) {
   if (!r) return "No scheduling rationale available yet.";
 
   if (r.boost && a.boost_until) {
-    return `Running now because you pressed Boost — until ${fmtClock(a.boost_until)}.`;
+    return `The plan includes a boost until ${fmtClock(a.boost_until)}.`;
   }
   if (r.skip_reason === "disabled") {
     return "Scheduling is turned off for this load (its enable switch is off).";
   }
   if (r.skip_reason === "no_price_data") {
     return (a.periods || []).length
-      ? "No price forecast is available, so it falls back to the fixed failsafe time."
+      ? "The plan uses the fixed failsafe time while prices are unavailable."
       : "Waiting for a price forecast — none is available right now, so nothing is scheduled.";
   }
   if (r.skip_reason) return skipSentence(r, a, c, sym);
@@ -1471,7 +1546,7 @@ function scheduledSentence(r, a, c, sym) {
     }
     parts.push(s + ".");
   } else if (c.min_service_minutes) {
-    parts.push(`Running its ${fmtDuration(c.min_service_minutes)} daily minimum.`);
+    parts.push(`The plan includes its ${fmtDuration(c.min_service_minutes)} daily minimum.`);
   }
 
   let s =
@@ -1513,6 +1588,9 @@ const DIAG_CSS = `
          background: var(--disabled-text-color); flex: 0 0 auto; }
   .dot.heating { background: #ff9800; }
   .dot.idle { background: #ffe082; }
+  .dot.on { background: var(--success-color, #4caf50); }
+  .dot.unknown { background: transparent; border: 1px dashed var(--secondary-text-color); box-sizing: border-box; }
+  .current { font-size: 0.78em; line-height: 1.45; color: var(--secondary-text-color); margin-top: 3px; }
   .sec { margin-top: 6px; }
   .sec .lbl { font-size: 0.6em; text-transform: uppercase; letter-spacing: 0.05em;
          color: var(--secondary-text-color); margin-bottom: 2px; }
@@ -1702,6 +1780,8 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
     const eid = esc(entityId);
     const compact = this._opt("compact", false);
     const expanded = this._expanded.has(entityId);
+    const facts = decisionFacts(a);
+    const current = facts ? `<div class="current">${esc(facts)}</div>` : "";
     const narrative = this._opt("show_rationale", true)
       ? `<div class="rationale">${rationaleText(a, sym)}</div>`
       : "";
@@ -1709,11 +1789,11 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
     if (compact) {
       // One tappable row; expanding reveals the narrative + structured detail.
       const body = expanded
-        ? `<div class="cbody">${narrative}${this._sections(entityId, a, sym)}</div>`
+        ? `<div class="cbody">${current}${narrative}${this._sections(entityId, a, sym)}</div>`
         : "";
       return `<div class="panel${first ? " first" : ""}">
         <div class="row${expanded ? " expanded" : ""}" data-entity="${eid}">
-          <span class="dot ${dotClass(a)}"></span>
+          ${statusDot(a)}
           <span class="name">${name}</span>
           <span class="badge-mode">${mode}</span>
           <span class="when">${when}</span>
@@ -1723,7 +1803,7 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
 
     // Narrative leads; the structured sections sit behind a "Details" toggle.
     const head = `<div class="head">
-        <span class="dot ${dotClass(a)}"></span>
+        ${statusDot(a)}
         <span class="name">${name}</span>
         <span class="badge-mode">${mode}</span>
         <span class="when">${when}</span>
@@ -1732,7 +1812,7 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
         <span class="lbl">Details</span><span class="chev">›</span>
       </div>`;
     const details = expanded ? this._sections(entityId, a, sym) : "";
-    return `<div class="panel${first ? " first" : ""}">${head}${narrative}${toggle}${details}</div>`;
+    return `<div class="panel${first ? " first" : ""}">${head}${current}${narrative}${toggle}${details}</div>`;
   }
 
   _handleAction(el) {

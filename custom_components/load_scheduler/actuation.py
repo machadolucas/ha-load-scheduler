@@ -57,7 +57,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from typing import NamedTuple
 
 from homeassistant.const import SERVICE_TURN_OFF, SERVICE_TURN_ON
 from homeassistant.core import Context, Event, HomeAssistant, State, callback
@@ -72,6 +76,7 @@ from .const import (
     COMMAND_PENDING_S,
     COMMAND_RESEND_S,
     CONF_BUY_PRICE_ENTITY,
+    CONF_DECISION_HISTORY,
     CONF_LIVE_SELL_ENTITY,
     CONF_NET_ENERGY_ENTITY,
     CONF_NET_EXPORT_THRESHOLD,
@@ -86,6 +91,7 @@ from .const import (
     EVENT_RUN_ENDED,
     EVENT_RUN_STARTED,
     MANUAL_OVERRIDE_GRACE_S,
+    PRICE_DROPOUT_GRACE_S,
     TEMP_FLOOR_HYSTERESIS,
     TEMP_STARTUP_CONFIRM_S,
     TEMP_STARTUP_WINDOW_S,
@@ -94,6 +100,7 @@ from .coordinator import LoadSchedulerCoordinator
 from .divert import DivertCandidate, decide_divert
 from .models import LoadConfig
 from .price_source import keep_on_at_price
+from .relay_binding import async_relay_has_conflict
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -107,7 +114,8 @@ def _as_float(state) -> float | None:
     if state is None:
         return None
     try:
-        return float(state.state)
+        value = float(state.state)
+        return value if math.isfinite(value) else None
     except (TypeError, ValueError):
         return None
 
@@ -128,6 +136,12 @@ def _change_source(context: Context | None) -> str:
     if context.parent_id:
         return SOURCE_SCRIPTED
     return SOURCE_UNKNOWN
+
+
+class _Decision(NamedTuple):
+    rule: str
+    desired: bool | None
+    until: datetime | None = None
 
 
 class LoadActuator:
@@ -177,6 +191,35 @@ class LoadActuator:
         self._boundary_refresh_pending = False
         self._checked_through: datetime | None = None
         self._unsubs: list = []
+        self._closed = False
+        self._decisions: dict[str, dict] = {}
+        self._decision_listeners: dict[str, Callable] = {}
+        self._decision_history: dict[str, deque] = {}
+        now = dt_util.utcnow()
+        for sid, saved in coordinator.restored_control.items():
+            until = dt_util.parse_datetime(saved["until"]) if saved.get("until") else None
+            if until and now < until:
+                self._override_until[sid] = until
+            stop = dt_util.parse_datetime(saved["stop"]) if saved.get("stop") else None
+            if stop and 0 <= (now - stop).total_seconds() < COMMAND_PENDING_S:
+                self._stop_requested[sid] = stop
+                if saved.get("starting"):
+                    self._pending_command[sid] = (True, stop)
+
+    @callback
+    def control_snapshot(self, sid: str) -> dict:
+        """Only durable relay intent, with original absolute deadlines."""
+        until = self._override_until.get(sid)
+        stop = self._stop_requested.get(sid)
+        return {
+            "until": until.isoformat() if until else None,
+            "stop": stop.isoformat() if stop else None,
+            "starting": self._cancelled_start(sid),
+        }
+
+    def _cancelled_start(self, sid: str) -> bool:
+        pending = self._pending_command.get(sid)
+        return sid in self._stop_requested and pending is not None and pending[0]
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -213,7 +256,8 @@ class LoadActuator:
                 continue
             entity_id = self._coordinator.load_config(sid).controlled_entity
             state = self._hass.states.get(entity_id) if entity_id else None
-            if state is not None and state.state == "off":
+            if state is not None and state.state == "off" and not self._cancelled_start(sid):
+                self._settle_stop(sid, dt_util.utcnow())
                 self._coordinator.note_driven(sid, False)
 
     @callback
@@ -224,6 +268,7 @@ class LoadActuator:
 
     @callback
     def async_shutdown(self) -> None:
+        self._closed = True
         if self._unsub_boundary is not None:
             self._unsub_boundary()
             self._unsub_boundary = None
@@ -271,6 +316,14 @@ class LoadActuator:
             self._hass, self._reconcile(), "ls_reconcile"
         )
 
+    @callback
+    def blocks_relay_handover(self, sid: str) -> bool:
+        """A rebind must not strand our load or transfer an outstanding command."""
+        pending = self._pending_command.get(sid)
+        return self._is_driven(sid) or bool(
+            pending and (dt_util.utcnow() - pending[1]).total_seconds() < COMMAND_PENDING_S
+        )
+
     def _is_driven(self, sid: str) -> bool:
         """Whether the integration currently holds this load's run ON."""
         rt = self._coordinator.runtime.get(sid)
@@ -307,7 +360,7 @@ class LoadActuator:
         now = dt_util.utcnow()
         for sid in self._coordinator.config_entry.subentries:
             cfg = self._coordinator.load_config(sid)
-            if cfg.controlled_entity != entity_id:
+            if cfg.is_informational or cfg.controlled_entity != entity_id:
                 continue
             new = event.data.get("new_state")
             old = event.data.get("old_state")
@@ -322,7 +375,18 @@ class LoadActuator:
             if old_state == new.state:
                 return
             is_on = new.state == "on"
+            if is_on and event.context.user_id and sid in self._stop_requested:
+                # A deliberate new user start wins over a cancelled pending start.
+                self._pending_command.pop(sid, None)
+                self._stop_requested.pop(sid, None)
+                self._override_until[sid] = now + timedelta(seconds=MANUAL_OVERRIDE_GRACE_S)
+                self._coordinator.note_driven(sid, False)
+                self._coordinator.save_runtime()
+                self._schedule_next_boundary()
+                return
             if old_state not in _KNOWN:
+                if not is_on and self._cancelled_start(sid):
+                    return  # reconnecting OFF doesn't acknowledge the cancelled ON
                 # Recovery (restart, relay back online): an off here is not an
                 # observed *stop* — it may have been off for hours — so it must
                 # not stamp `_off_since`, or min_off / separation would hold the
@@ -397,6 +461,7 @@ class LoadActuator:
         grace = now + timedelta(seconds=MANUAL_OVERRIDE_GRACE_S)
         current = self._override_until.get(sid)
         self._override_until[sid] = max(current, grace) if current else grace
+        self._coordinator.save_runtime()
         self._schedule_next_boundary()
 
     def _note_recovery(self, sid: str, is_on: bool, now: datetime) -> None:
@@ -683,13 +748,25 @@ class LoadActuator:
         now = dt_util.utcnow()
         if not cfg.is_informational and cfg.controlled_entity:
             state = self._hass.states.get(cfg.controlled_entity)
-            if state is not None and state.state == "off":
+            pending = self._pending_command.get(sid)
+            if (
+                pending
+                and pending[0]
+                and self._is_driven(sid)
+                and (now - pending[1]).total_seconds() < COMMAND_PENDING_S
+                and (state is None or state.state != "on")
+            ):
+                # The ON can still arrive. Keep ownership and cancel the
+                # eventual echo even across an unavailable state or a reload.
+                self._stop_requested[sid] = now
+            elif state is not None and state.state == "off":
                 self._coordinator.note_driven(sid, False)  # nothing running to own
             else:
                 if self._is_driven(sid) or not cfg.coexist:
                     self._stop_requested[sid] = now
                 await self._apply(sid, cfg, False)
         self._override_until[sid] = now + timedelta(seconds=MANUAL_OVERRIDE_GRACE_S)
+        self._coordinator.save_runtime()
         self._schedule_next_boundary()
 
     def _stop_holds_off(self, sid: str, cfg: LoadConfig, now: datetime) -> bool:
@@ -697,12 +774,16 @@ class LoadActuator:
         requested = self._stop_requested.get(sid)
         if requested is None:
             return False
-        if (now - requested).total_seconds() > COMMAND_PENDING_S or (
+        if (now - requested).total_seconds() >= COMMAND_PENDING_S or (
             cfg.coexist and not self._is_driven(sid)
         ):
             # Expired (a relay that never confirms mustn't be held forever), or
             # the run is no longer ours to switch off.
+            if self._cancelled_start(sid) and not self._controlled_is_on(cfg):
+                self._pending_command.pop(sid, None)
+                self._coordinator.note_driven(sid, False)
             self._stop_requested.pop(sid, None)
+            self._coordinator.save_runtime()
             return False
         return True
 
@@ -756,48 +837,107 @@ class LoadActuator:
         return False
 
     def _desired_on(self, sid: str, cfg: LoadConfig) -> bool | None:
-        """Resolve the desired controlled-entity state, or None to not touch."""
+        return self._decision(sid, cfg).desired
+
+    def _decision(self, sid: str, cfg: LoadConfig) -> _Decision:
+        """Resolve precedence once. Display exactly what drives the relay."""
+        now = dt_util.utcnow()
         if cfg.is_informational or not cfg.controlled_entity:
-            return None
-        # An explicit stop outranks its own back-off until the off is seen.
-        if self._stop_holds_off(sid, cfg, dt_util.utcnow()):
-            return False
+            return _Decision("informational", None)
+        if async_relay_has_conflict(self._hass, cfg.controlled_entity):
+            return _Decision("relay_conflict", None)
+        if self._stop_holds_off(sid, cfg, now):
+            waiting = self._cancelled_start(sid) and not self._controlled_is_on(cfg)
+            expiry = self._stop_requested[sid] + timedelta(seconds=COMMAND_PENDING_S)
+            return _Decision("stop", None if waiting else False, expiry)
         if self._override_active(sid):
-            return None
-        # Low-temp safety floor (overrides everything below) — checked before
-        # the plan, so a dead price feed (no plan, or a plan error) and a cold
-        # room still means heat.
+            return _Decision("manual_hold", None, self._override_until[sid])
+        # These protections are independent of whether there is a plan.
         if self._temp_floor(sid, cfg):
-            return True
+            return _Decision(
+                "temperature",
+                True,
+                self._temp_confirm_at.get(cfg.temp_entity)
+                if sid not in self._floor_active
+                else None,
+            )
+        enabled = self._coordinator.runtime_for(sid).enabled
         if (
             cfg.keep_on_price is not None
-            and self._coordinator.runtime_for(sid).enabled
-            and keep_on_at_price(
-                self._coordinator.current_buy_price(dt_util.utcnow()), cfg.keep_on_price
-            )
+            and enabled
+            and keep_on_at_price(self._coordinator.current_buy_price(now), cfg.keep_on_price)
         ):
-            return True
+            until = next(
+                (
+                    slot.end
+                    for slot in self._coordinator.keep_on_price_slots()
+                    if slot.start <= now < slot.end
+                ),
+                None,
+            )
+            return _Decision("keep_on_price", True, until)
         plan = (self._coordinator.data or {}).get(sid)
         if plan is not None and plan.error == ERROR_AWAITING_PRICES:
-            # Just restarted, prices not loaded yet: keep whatever is running
-            # (or not) as it is until there is a plan. Switching an owned run
-            # off here and back on seconds later was a needless relay cycle.
-            return None
+            # Leave an existing run alone while the price source starts.
+            until = self._coordinator._started_at + timedelta(seconds=PRICE_DROPOUT_GRACE_S)
+            return _Decision("awaiting_prices", None, until)
         if plan is None or plan.error:
-            # No usable plan (a failsafe run is a plan without an error) and the
-            # floor isn't holding it: nothing gives us a reason to keep a run we
-            # own going, so switch it off (retried until observed — ownership
-            # clears then). Returning None left a released floor's heat on for as
-            # long as the price feed stayed dead — and a restart mid-run lost any
-            # in-memory memory of the floor, so this keys off persisted ownership
-            # alone. An unreadable temp sensor releases the floor the same way.
-            # A run we don't own is still left alone.
-            return False if self._is_driven(sid) else None
-        if plan.active_period(dt_util.utcnow()) is not None:
-            return True
-        return sid in self._diverted and self._coordinator.runtime_for(sid).enabled
+            # Without a plan release only our own run, including a safety
+            # floor which has warmed up while the price source is offline.
+            return _Decision("no_plan", False if self._is_driven(sid) else None)
+        if active := plan.active_period(now):
+            if plan.boost_until and plan.boost_until > now:
+                return _Decision("boost", True, plan.boost_until)
+            return _Decision("failsafe" if plan.failsafe else "schedule", True, active.end)
+        if sid in self._diverted and enabled:
+            return _Decision("divert", True)
+        if cfg.coexist and not self._is_driven(sid) and self._controlled_is_on(cfg):
+            return _Decision("external", None)
+        return _Decision("idle" if enabled else "disabled", False)
+
+    @callback
+    def async_listen_decision(self, sid: str, listener: Callable) -> Callable:
+        """Update the schedule entity independently of coordinator refreshes."""
+        self._decision_listeners[sid] = listener
+        return lambda: self._decision_listeners.pop(sid, None)
+
+    def decision_attributes(self, sid: str) -> dict:
+        return self._decisions.get(sid, {})
+
+    @callback
+    def _publish_decision(self, sid: str, cfg: LoadConfig, decision: _Decision) -> None:
+        state = self._hass.states.get(cfg.controlled_entity) if cfg.controlled_entity else None
+        observed = (
+            state.state
+            if state and state.state in _KNOWN
+            else ("unknown" if cfg.controlled_entity else None)
+        )
+        pending = self._pending_command.get(sid)
+        if pending and (dt_util.utcnow() - pending[1]).total_seconds() >= COMMAND_PENDING_S:
+            pending = None
+        desired = False if decision.rule == "stop" else decision.desired
+        current = {
+            "decision_rule": decision.rule,
+            "decision_until": decision.until.isoformat() if decision.until else None,
+            "requested_state": None if desired is None else ("on" if desired else "off"),
+            "observed_state": observed,
+            "pending_command": None if not pending else ("on" if pending[0] else "off"),
+        }
+        previous = self._decisions.get(sid, {})
+        if current == previous:
+            return
+        if decision.rule != previous.get("decision_rule"):
+            _LOGGER.debug("%s decision changed to %s", cfg.name, decision.rule)
+            if self._coordinator.config_entry.data.get(CONF_DECISION_HISTORY):
+                history = self._decision_history.setdefault(sid, deque(maxlen=20))
+                history.append({"at": dt_util.utcnow().isoformat(), **current})
+        self._decisions[sid] = current
+        if listener := self._decision_listeners.get(sid):
+            listener()
 
     async def _reconcile(self) -> None:
+        if self._closed:
+            return
         if self._reconciling:
             # A pass is mid-await; have it run once more when done rather than
             # interleaving a second pass over the same (stale) states.
@@ -809,25 +949,34 @@ class LoadActuator:
             while again:
                 self._reconcile_again = False
                 for sid in list(self._coordinator.config_entry.subentries):
+                    if self._closed:
+                        return
                     if sid not in self._coordinator.config_entry.subentries:
                         continue  # removed while an earlier load was awaited
                     cfg = self._coordinator.load_config(sid)
-                    desired = self._desired_on(sid, cfg)
+                    decision = self._decision(sid, cfg)
                     # A live price/net event can run before the end timer, or
                     # while the recorder is still measuring delivery. Gate
                     # scheduled offs here, wherever the reconcile came from.
                     waiting = self._refresh_if_ended(sid)
-                    if waiting and desired is False and sid not in self._stop_requested:
-                        continue
-                    if desired is None:
-                        continue
-                    await self._apply(sid, cfg, desired)
+                    if waiting and decision.desired is False and sid not in self._stop_requested:
+                        decision = _Decision("refreshing", None)
+                    if decision.desired is not None:
+                        await self._apply(sid, cfg, decision.desired)
+                    if not self._closed and sid in self._coordinator.config_entry.subentries:
+                        self._publish_decision(sid, cfg, decision)
                 again = self._reconcile_again
         finally:
             self._reconciling = False
 
     async def _apply(self, sid: str, cfg: LoadConfig, desired_on: bool) -> None:
         entity_id = cfg.controlled_entity
+        if (
+            self._closed
+            or self._coordinator.bindings.get(sid, (None, None))[0] != entity_id
+            or async_relay_has_conflict(self._hass, entity_id)
+        ):
+            return
         state = self._hass.states.get(entity_id)
         if state is None or state.state not in _KNOWN:
             # An unavailable relay (or a Z2M switch still restoring after a
@@ -879,6 +1028,8 @@ class LoadActuator:
         off_since = self._off_since.get(sid)
         until = self._override_until.get(sid)
         return {
+            **self.decision_attributes(sid),
+            "decision_history": list(self._decision_history.get(sid, ())),
             "diverted": sid in self._diverted,
             "override_until": until.isoformat() if until else None,
             "override_active": self._override_active(sid),
@@ -911,6 +1062,12 @@ class LoadActuator:
             for t in (p.start, p.end)
             if t > now
         ]
+        # A boost may end inside a merged period with no physical switch change.
+        bounds.extend(
+            plan.boost_until
+            for plan in (self._coordinator.data or {}).values()
+            if plan.boost_until and plan.boost_until > now
+        )
         bounds.extend(t for t in self._override_until.values() if t > now)
         bounds.extend(t for t in self._temp_confirm_at.values() if t > now)
         # Price edges matter even with an empty plan (e.g. a zero-target floor
@@ -935,6 +1092,8 @@ class LoadActuator:
 
     @callback
     def _schedule_next_boundary(self) -> None:
+        if self._closed:
+            return
         if self._unsub_boundary is not None:
             self._unsub_boundary()
             self._unsub_boundary = None
@@ -979,4 +1138,5 @@ class LoadActuator:
             # stop instead of retrying the same boundary in a tight loop.
             self._checked_through = started
             self._boundary_refresh_pending = False
-        self._evaluate("boundary refresh")
+        if not self._closed:
+            self._evaluate("boundary refresh")

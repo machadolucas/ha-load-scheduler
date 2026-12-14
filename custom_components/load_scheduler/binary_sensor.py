@@ -54,11 +54,13 @@ class LoadRunningBinarySensor(LoadSchedulerEntity, BinarySensorEntity):
         self._unsub_controlled = None
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         cfg = self.coordinator.load_config(self._subentry_id)
         if cfg.controlled_entity:
             state = self.coordinator.hass.states.get(cfg.controlled_entity)
-            return state is not None and state.state == "on"
+            if state is None or state.state not in ("on", "off"):
+                return None
+            return state.state == "on"
         plan = self._plan
         return bool(plan and plan.active_period(dt_util.utcnow()))
 

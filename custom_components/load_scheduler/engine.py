@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import cache
 
 # Small tolerance (minutes) for floating-point time comparisons.
 _EPS = 1e-6
@@ -150,6 +151,12 @@ class LoadParams:
     # End of the quarter selected and in progress at the previous replan.
     # A relay still reporting "on" at the boundary cannot buy another one.
     finish_quarter_until: datetime | None = None
+    # By default a new sequential cycle begins on a tariff boundary. Opt in
+    # to starting inside a tariff slot when that puts its end on a boundary.
+    allow_mid_slot_start: bool = False
+    # The coordinator can subdivide tariff slots for valuation. Such cuts are
+    # not start boundaries unless mid-slot starts are enabled.
+    allowed_starts: frozenset[datetime] | None = None
 
 
 def effective_cost(slot: Slot, draw_kw: float | None, solar_enabled: bool) -> float:
@@ -827,21 +834,164 @@ def _sequential_blocks(params: LoadParams) -> list[float]:
     return [total - (count - 1) * per_run] + [per_run] * (count - 1)
 
 
-def plan_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
-    """Find the cheapest contiguous block(s) of ``target_minutes``.
+class _CyclePrices:
+    """Quote contiguous runs, including ones whose edges cut a price slot."""
 
-    Supports ``runs_per_day > 1`` (e.g. run the washing machine twice): the
-    best block is chosen, then its slots plus a ``min_separation_minutes``
-    guard are excluded and the next best non-overlapping block is found.
+    def __init__(self, grid: _Grid) -> None:
+        self.grid = grid
+        self.prefix = [0.0]
+        self.contiguous_end = grid.end.copy()
+        for a, b, cost in zip(grid.start, grid.end, grid.cost, strict=True):
+            self.prefix.append(self.prefix[-1] + (b - a) * cost)
+        for i in range(len(grid.start) - 2, -1, -1):
+            if abs(grid.end[i] - grid.start[i + 1]) <= _EPS:
+                self.contiguous_end[i] = self.contiguous_end[i + 1]
 
-    A block must respect the price ``cap`` (minutes-weighted). Only an
-    outstanding min-service floor is cap-exempt: when no cap-compliant block
-    fits, a block of just the floor's length (at least ``min_run``) is placed
-    uncapped, preferring to finish by ``min_service_by``. A cycle already
-    running (``running_minutes``) is continued in place from the window start
-    to its fixed end instead of re-optimised, and the next cycle — or, after a
-    stop (``stopped_minutes``), any cycle — keeps the separation guard.
+    def quote(self, a: float, b: float) -> float | None:
+        grid = self.grid
+        i = bisect_right(grid.start, a + _EPS) - 1
+        if i < 0 or a >= grid.end[i] - _EPS or b > self.contiguous_end[i] + _EPS:
+            return None
+        j = bisect_left(grid.end, b - _EPS)
+        start_cost = self.prefix[i] + (a - grid.start[i]) * grid.cost[i]
+        end_cost = self.prefix[j] + (b - grid.start[j]) * grid.cost[j]
+        return end_cost - start_cost
+
+
+@dataclass(frozen=True, slots=True)
+class _CyclePath:
+    spans: tuple[tuple[float, float], ...] = ()
+    before_deadline: float = 0.0
+    completed: int = 0
+    cost: float = 0.0
+
+
+def _place_cycles(
+    grid: _Grid,
+    params: LoadParams,
+    blocks: list[float],
+    *,
+    floor: float,
+    floor_by_deadline: float,
+    earliest: float,
+    guard: float,
+) -> tuple[tuple[float, float], ...]:
+    """Maximise service and cycle count, then price the best legal schedule.
+
+    Each layer places one cycle. Within a layer, paths with the same remaining
+    lengths, runtime and end are interchangeable for all future starts. For a
+    tariff-aligned start, a sweep keeps the best prefix far enough in the past.
+    A prefix can also add a cycle exactly when its own separation expires.
     """
+    if not blocks:
+        return ()
+    quote = cache(_CyclePrices(grid).quote)
+    limit = grid.end[-1] if params.min_service_by is None else grid.offset(params.min_service_by)
+    if params.allowed_starts is None:
+        tariff_starts = set(grid.start)
+        end_edges = set(grid.end)
+    else:
+        tariff_starts = {grid.offset(at) for at in params.allowed_starts}
+        # Only the original tariff boundaries and the edges of actual coverage
+        # can end an opt-in mid-slot cycle. PV-only subdivisions affect its cost.
+        end_edges = tariff_starts | {grid.end[-1]}
+        end_edges.update(a for a, b in zip(grid.end, grid.start[1:], strict=False) if b - a > _EPS)
+    tariff_starts.add(0.0)  # a window can open inside a tariff slot
+    end_edges.add(limit)
+    starts_by_length: dict[float, list[float]] = {}
+
+    def starts_for(length: float) -> list[float]:
+        if length not in starts_by_length:
+            starts = tariff_starts
+            if params.allow_mid_slot_start:
+                starts = starts | {end - length for end in end_edges}
+            starts_by_length[length] = sorted(
+                a for a in starts if a >= earliest - _EPS and a + length <= grid.end[-1] + _EPS
+            )
+        return starts_by_length[length]
+
+    def rank(path: _CyclePath, minutes: float) -> tuple:
+        return (
+            -min(floor_by_deadline, path.before_deadline),
+            -min(floor, minutes),
+            -path.completed,
+            -minutes,
+            round(path.cost, 8),
+            path.spans,
+        )
+
+    def prefixes(previous: list, starts: list[float]):
+        # A prefix finishing before the new start contributes the same
+        # pre-deadline minutes if that start is still today. After the limit,
+        # later cycles cannot change that score.
+        prefix = None
+        cursor = 0
+        for a in starts:
+            while cursor < len(previous) and previous[cursor][0] + guard <= a + _EPS:
+                entry = previous[cursor][1]
+                if prefix is None or entry[0] < prefix[0]:
+                    prefix = entry
+                cursor += 1
+            if prefix is not None:
+                yield a, prefix[1]
+        for end, (_, path) in previous:
+            yield end + guard, path
+
+    lengths = tuple(sorted(max(length, params.min_run_minutes) for length in blocks))
+    best = _CyclePath()
+    best_rank = rank(best, 0.0)
+    paths = {(lengths, 0.0): {earliest - guard: (best_rank, best)}}
+    cap = params.cap
+    for _ in lengths:
+        next_paths: dict[tuple[tuple[float, ...], float], dict] = {}
+        for (remaining, minutes), by_end in paths.items():
+            previous = sorted(by_end.items())
+            floor_left = max(0.0, floor - minutes)
+            for request in dict.fromkeys(remaining):
+                idx = remaining.index(request)
+                rest = remaining[:idx] + remaining[idx + 1 :]
+                exempt = (
+                    min(request, max(floor_left, params.min_run_minutes)) if floor_left else 0.0
+                )
+                choices = (request, exempt) if _EPS < exempt < request - _EPS else (request,)
+                for length in choices:
+                    total_minutes = round(minutes + length, 8)
+                    bucket = next_paths.setdefault((rest, total_minutes), {})
+                    full = length >= request - _EPS
+                    extra = length - exempt
+                    for a, prefix in prefixes(previous, starts_for(length)):
+                        b = a + length
+                        total = quote(a, b)
+                        if total is None:
+                            continue
+                        if cap is not None and total > (cap + _EPS) * length and extra > _EPS:
+                            # Only the outstanding floor (rounded up to min_run)
+                            # can be purchased above the cap.
+                            tail = quote(a + exempt, b) if exempt else total
+                            if tail is None or tail > (cap + _EPS) * extra:
+                                continue
+                        path = _CyclePath(
+                            spans=(*prefix.spans, (a, b)),
+                            before_deadline=prefix.before_deadline + max(0.0, min(b, limit) - a),
+                            completed=prefix.completed + full,
+                            cost=prefix.cost + total,
+                        )
+                        key = rank(path, total_minutes)
+                        end = round(b, 8)
+                        old = bucket.get(end)
+                        if old is None or key < old[0]:
+                            bucket[end] = (key, path)
+                        if key < best_rank:
+                            best, best_rank = path, key
+        paths = {state: options for state, options in next_paths.items() if options}
+        if not paths:
+            break
+
+    return best.spans
+
+
+def plan_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
+    """Find contiguous cycles, meeting daily minimum service before price ranking."""
     blocks = _sequential_blocks(params)
     mandatory = _mandatory_minutes(params)
     if not blocks and mandatory <= _EPS:
@@ -851,73 +1001,48 @@ def plan_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         return []
 
     grid = _Grid(win, params)
-    floor_left = params.min_service_minutes
-    results: list[Period] = []
-
-    # Runs closer than min_off would only get bridged by the safety net into one
-    # long run through unpriced slots, so the guard honours it too.
+    floor = params.min_service_minutes
     guard = max(params.min_separation_minutes, params.min_off_minutes)
-
-    def commit(a: float, b: float) -> None:
-        nonlocal floor_left
-        results.extend(_merge(grid.take(a, b, guard=guard)))
-        floor_left -= b - a
+    pinned_end = 0.0
+    earliest = 0.0
 
     running = params.running_minutes
     if running > _EPS:
-        # The cycle in progress continues in place, to ends fixed by the clock
-        # so no replan can stretch it (sizing it from delivered let an idle
-        # feedback re-pin a full run every minute, and a lagging delivered
-        # glued the next cycle onto this one). Two parts:
-        #  * mandatory — out to min_run, cap-exempt, even with nothing left
-        #    (a plan that rounded a small target or floor up to min_run must
-        #    not cut its own run short at the next replan);
-        #  * discretionary — on to the run length, only while this cycle still
-        #    has minutes to deliver, and cap-checked like any block (the floor
-        #    part excepted): it's a choice, not hardware protection.
-        # The in-progress cycle is blocks[0] (the one that absorbed delivered);
-        # it is spent either way, and the guard after it keeps the next cycle
-        # separated. Direct callers without run_minutes: the block stands in
-        # for the run length.
+        # Fixed by the on-clock, even if delivered data lags or the element idles.
+        # Minimum run and outstanding floor are exempt; the remaining suffix
+        # of this active cycle stays subject to the live cap.
         cycle = blocks.pop(0) if blocks else 0.0
         run_len = params.run_minutes if params.run_minutes is not None else cycle
         wanted = min(max(0.0, run_len - running), cycle)
-        exempt = max(mandatory, min(wanted, max(0.0, floor_left)))
-        end = grid.contiguous_from(0.0, max(mandatory, wanted))
-        exempt = min(exempt, end)
+        exempt = max(mandatory, min(wanted, floor))
+        pinned_end = grid.contiguous_from(0.0, max(mandatory, wanted))
+        exempt = min(exempt, pinned_end)
         if (
             params.cap is not None
-            and end > exempt + _EPS
-            and grid.cost_between(exempt, end) / (end - exempt) > params.cap + _EPS
+            and pinned_end > exempt + _EPS
+            and grid.cost_between(exempt, pinned_end) / (pinned_end - exempt) > params.cap + _EPS
         ):
-            end = exempt
-        commit(0.0, end)
-    elif params.stopped_minutes is not None and params.stopped_minutes < guard:
-        # ``take`` cuts the grid at the guard's end, so a restart exactly when
-        # the separation expires — mid-slot — is on offer. None: no guard.
-        grid.take(0.0, 0.0, guard=guard - params.stopped_minutes)
+            pinned_end = exempt
+        earliest = pinned_end + guard
+    elif params.stopped_minutes is not None:
+        earliest = max(0.0, guard - params.stopped_minutes)
 
-    min_run = params.min_run_minutes
-    # Largest first: a short partial block placed first could split the cheap
-    # stretch a full run needs.
-    for length in sorted(blocks, reverse=True):
-        # A block shorter than min_run would only be dropped by the safety net,
-        # so a small target would never run at all; round it up instead.
-        length = max(length, min_run)
-        block = _best_block(grid, length, cap=params.cap)
-        if block is None and floor_left > _EPS:
-            # Rounded up to a legal run, as in ``_plan_runs``: a floor below
-            # min_run would only be dropped by the safety net.
-            floor = max(min(floor_left, length), min_run)
-            for limit in dict.fromkeys((params.min_service_by, None)):
-                block = _best_block(grid, floor, not_after=limit)
-                if block is not None:
-                    break
-        if block is not None:
-            commit(block[0], block[1])
-
-    results.sort(key=lambda p: p.start)
-    return results
+    floor_left = max(0.0, floor - pinned_end)
+    same_day_end = pinned_end
+    if params.min_service_by is not None:
+        same_day_end = max(0.0, min(pinned_end, grid.offset(params.min_service_by)))
+    cycles = _place_cycles(
+        grid,
+        params,
+        blocks,
+        floor=floor_left,
+        floor_by_deadline=max(0.0, floor - same_day_end),
+        earliest=earliest,
+        guard=guard,
+    )
+    if pinned_end > _EPS:
+        cycles = ((0.0, pinned_end), *cycles)
+    return [period for a, b in cycles for period in _merge(grid.take(a, b))]
 
 
 def compute_plan(slots: list[Slot], params: LoadParams) -> list[Period]:
@@ -994,7 +1119,7 @@ def enforce_min_run_off(
     for p in ordered[1:]:
         last = merged[-1]
         gap = (p.start - last.end).total_seconds() / 60.0
-        if gap < min_off:
+        if gap < min_off - _EPS:
             w_last, w_p = last.minutes, p.minutes
             cost_min, w_gap = gap_cost(last.end, p.start) if gap_cost and gap > 0 else (0.0, 0.0)
             total = w_last + w_p + w_gap

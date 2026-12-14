@@ -6,6 +6,7 @@ import importlib.util
 import pathlib
 import sys
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -283,6 +284,111 @@ def test_null_price_leaves_a_gap_instead_of_stretching_the_previous_slot():
         (t0, t0 + timedelta(minutes=15)),
         (t0 + timedelta(minutes=30), t0 + timedelta(minutes=45)),
     ]
+
+
+def test_invalid_prices_preserve_gaps_and_finite_negatives():
+    t0 = datetime(2026, 5, 28, tzinfo=UTC)
+    prices = [
+        {"start": t0 + timedelta(minutes=15 * index), "buy": buy, "sell": sell}
+        for index, (buy, sell) in enumerate(
+            [("-0.02", "-0.03"), ("nan", 0.1), (float("inf"), 0.1), (0.0, "-inf"), (True, 0.1)]
+        )
+    ]
+
+    assert ps.normalize({"prices": prices}) == [
+        ps.ForecastSlot(t0, t0 + timedelta(minutes=15), -0.02, -0.03),
+        ps.ForecastSlot(t0 + timedelta(minutes=45), t0 + timedelta(hours=1), 0.0),
+    ]
+
+
+def test_completely_missing_price_row_leaves_gap():
+    t0 = datetime(2026, 5, 28, tzinfo=UTC)
+    items = [
+        {"start": t0 + timedelta(minutes=minute), "price": price}
+        for minute, price in [(0, 0.01), (30, 0.50), (45, 0.60)]
+    ]
+    slots = ps.normalize({"prices": items})
+
+    assert slots[0].end == t0 + timedelta(minutes=15)
+    assert ps.buy_price_at(slots, t0 + timedelta(minutes=15)) is None
+    assert ps.buy_price_at(slots, t0 + timedelta(minutes=30)) == 0.50
+
+
+def test_format_detection_skips_bad_leading_rows_and_keeps_known_boundaries():
+    t0 = datetime(2026, 5, 28, tzinfo=UTC)
+    quarter = timedelta(minutes=15)
+    prices = [
+        None,
+        {"start": t0},
+        {"start": t0 + quarter, "buy": 0.2},
+        {"start": t0 + 2 * quarter, "end": "broken", "buy": 0.1},
+        {"start": t0 + 3 * quarter, "end": t0 + 2 * quarter, "buy": 0.3},
+        {"start": t0 + 4 * quarter, "end": t0 + 5 * quarter, "buy": 0.4, "sell": 0.05},
+    ]
+
+    assert ps.normalize({"prices": prices}) == [
+        ps.ForecastSlot(t0 + quarter, t0 + 2 * quarter, 0.2),
+        ps.ForecastSlot(t0 + 4 * quarter, t0 + 5 * quarter, 0.4, 0.05),
+    ]
+
+
+def test_overlapping_explicit_intervals_are_ambiguous():
+    t0 = datetime(2026, 5, 28, tzinfo=UTC)
+    attrs = {
+        "raw_today": [{"start": t0, "end": t0 + timedelta(hours=1), "value": 0.2}],
+        "raw_tomorrow": [
+            {
+                "start": t0 + timedelta(minutes=15),
+                "end": t0 + timedelta(minutes=30),
+                "value": 0.1,
+            }
+        ],
+    }
+
+    with pytest.raises(ps.PriceFormatError, match="overlapping price intervals"):
+        ps.normalize(attrs)
+
+
+@pytest.mark.parametrize("embedded_sell", [None, 0.01])
+def test_merge_finer_sell_slots_splits_buy_at_each_boundary_and_keeps_gaps(embedded_sell):
+    t0 = datetime(2026, 5, 28, tzinfo=UTC)
+    quarter = timedelta(minutes=15)
+    buy = [ps.ForecastSlot(t0, t0 + 4 * quarter, 0.2, embedded_sell)]
+    sell = [
+        ps.ForecastSlot(t0 + 2 * quarter, t0 + 3 * quarter, 0.04),
+        ps.ForecastSlot(t0 - quarter, t0 + quarter, -0.03),
+    ]
+
+    assert ps.merge_sell(buy, sell) == [
+        ps.ForecastSlot(t0, t0 + quarter, 0.2, -0.03),
+        ps.ForecastSlot(t0 + quarter, t0 + 2 * quarter, 0.2, embedded_sell),
+        ps.ForecastSlot(t0 + 2 * quarter, t0 + 3 * quarter, 0.2, 0.04),
+        ps.ForecastSlot(t0 + 3 * quarter, t0 + 4 * quarter, 0.2, embedded_sell),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("state", "stale", "error"),
+    [
+        ("unknown", False, "unknown"),
+        ("unavailable", False, "unavailable"),
+        ("0.10", True, "stale"),
+        ("0.10", "true", "stale"),
+    ],
+)
+def test_state_rejects_retained_forecast_data_when_unusable(state, stale, error):
+    t0 = datetime(2026, 5, 28, tzinfo=UTC)
+    attrs = {"data_today": _quarter_hours(t0, 1), "stale": stale}
+
+    with pytest.raises(ps.PriceFormatError, match=error):
+        ps.slots_from_state(SimpleNamespace(state=state, attributes=attrs))
+
+
+def test_state_accepts_attribute_only_object_and_ignores_false_stale_flag():
+    t0 = datetime(2026, 5, 28, tzinfo=UTC)
+    attrs = {"data_today": _quarter_hours(t0, 1), "stale": "false"}
+
+    assert ps.slots_from_state(SimpleNamespace(attributes=attrs)) == ps.normalize(attrs)
 
 
 @pytest.mark.parametrize(

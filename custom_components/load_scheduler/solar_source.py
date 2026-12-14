@@ -14,10 +14,14 @@ energy.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
+from math import isfinite
 
-from .engine import Slot
+from .engine import LoadParams, ScheduleMode, Slot, _window_slots
 
 _FORECAST_ATTRS = ["detailedForecast", "detailedHourly", "forecast", "watts"]
 _START_KEYS = ["period_start", "start", "time", "datetime", "from"]
@@ -90,9 +94,12 @@ def parse_solar(attributes: dict) -> list[SolarPeriod]:
         power: float | None = None
         if value is not None and not isinstance(value, bool):
             try:
-                power = float(value) / divisor
-            except (TypeError, ValueError):
-                power = None
+                estimate = float(value) / divisor
+            except (OverflowError, TypeError, ValueError):
+                pass
+            else:
+                if isfinite(estimate):
+                    power = estimate
         parsed.append((start, power))
     if not any(p[1] is not None for p in parsed):
         raise SolarFormatError(f"no usable items in {attr!r}")
@@ -118,25 +125,29 @@ def parse_solar(attributes: dict) -> list[SolarPeriod]:
 
 
 def merge_solar(*period_lists: list[SolarPeriod]) -> list[SolarPeriod]:
-    """Concatenate several forecasts (e.g. today + tomorrow), dropping dup starts."""
-    seen: set[datetime] = set()
-    out: list[SolarPeriod] = []
+    """Join forecast windows without counting their overlap twice."""
+    by_start: dict[datetime, SolarPeriod] = {}
     for periods in period_lists:
-        for p in periods:
-            if p.start in seen:
-                continue
-            seen.add(p.start)
-            out.append(p)
-    out.sort(key=lambda p: p.start)
-    return out
+        for period in periods:
+            by_start.setdefault(period.start, period)
+    merged: list[SolarPeriod] = []
+    for period in sorted(by_start.values(), key=lambda p: p.start):
+        start = max(period.start, merged[-1].end) if merged else period.start
+        if start < period.end:
+            merged.append(replace(period, start=start))
+    return merged
 
 
-def available_kwh_by_slot(periods: list[SolarPeriod], slots: list[Slot]) -> dict[datetime, float]:
+def available_kwh_by_slot(
+    periods: list[SolarPeriod], slots: list[Slot], *, max_power_kw: float | None = None
+) -> dict[datetime, float]:
     """Energy (kWh) forecast to be produced during each slot, by slot start.
 
     Integrates each overlapping forecast period's power across the slot. Both
     lists are swept in start order, so this is linear rather than slots ×
-    periods (it runs on every refresh over a multi-day horizon).
+    periods (it runs on every refresh over a multi-day horizon). Cap each
+    overlap to the load's draw when pricing a run: excess from a brief PV pulse
+    cannot cover imports elsewhere in the slot.
     """
     ordered = sorted(periods, key=lambda p: p.start)
     result: dict[datetime, float] = {}
@@ -151,7 +162,58 @@ def available_kwh_by_slot(periods: list[SolarPeriod], slots: list[Slot]) -> dict
             p = ordered[j]
             overlap = (min(slot.end, p.end) - max(slot.start, p.start)).total_seconds()
             if overlap > 0:
-                energy += p.power_kw * (overlap / 3600.0)
+                power = p.power_kw if max_power_kw is None else min(p.power_kw, max_power_kw)
+                energy += power * (overlap / 3600.0)
             j += 1
         result[slot.start] = energy
     return result
+
+
+def interval_parts(
+    start: datetime, end: datetime, boundaries: list[datetime]
+) -> Iterator[tuple[datetime, datetime]]:
+    """Split an interval at the strictly interior edges in a sorted timeline."""
+    if start < end:
+        left = bisect_right(boundaries, start)
+        right = bisect_left(boundaries, end)
+        yield from pairwise([start, *boundaries[left:right], end])
+
+
+def slots_for_plan(
+    slots: list[Slot], quarters: list[Slot], surplus: list[SolarPeriod], params: LoadParams
+) -> list[Slot]:
+    """Price the load's legal candidates against the remaining solar timeline."""
+    non_sequential = params.mode is ScheduleMode.NON_SEQUENTIAL
+    # When only min_off is set, the engine derives the size of a run from
+    # the native price slots. Keep their geometry even at window edges.
+    preserve_unit = non_sequential and params.min_off_minutes and not params.min_run_minutes
+    if non_sequential and not (params.min_off_minutes or params.min_run_minutes):
+        # A solar edge inside a quarter changes its price, never its run length.
+        slots = quarters
+    elif not non_sequential:
+        edges = {t for period in surplus for t in (period.start, period.end)}
+        for left, right in pairwise(surplus):
+            if left.end == right.start and left.power_kw == right.power_kw:
+                edges.discard(right.start)
+        boundaries = sorted(edges)
+        slots = [
+            replace(slot, start=start, end=end)
+            for slot in slots
+            for start, end in interval_parts(slot.start, slot.end, boundaries)
+        ]
+    clipped = _window_slots(slots, params.window)
+    excess = available_kwh_by_slot(surplus, clipped, max_power_kw=params.draw_kw)
+    if not preserve_unit:
+        return [replace(slot, excess_kwh=excess[slot.start]) for slot in clipped]
+
+    # The engine will clip these original slots to the window. Invert that
+    # uniform scaling so the clipped candidate gets exactly its own surplus.
+    window_start, window_end = (edge.astimezone(UTC) for edge in params.window)
+    return [
+        replace(
+            slot,
+            excess_kwh=excess[start] * ((slot.end - slot.start) / (end - start)),
+        )
+        for slot in slots
+        if (start := max(window_start, slot.start)) < (end := min(window_end, slot.end))
+    ]

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 
 from .const import (
+    CONF_ALLOW_MID_SLOT_START,
     CONF_ALLOW_SOLAR,
     CONF_COEXIST,
     CONF_CONTROLLED_ENTITY,
@@ -90,6 +91,7 @@ class LoadConfig:
     target_type: str
     delivered_entity: str | None
     keep_on_price: float | None = None
+    allow_mid_slot_start: bool = False
 
     @classmethod
     def from_subentry(cls, data: Mapping) -> LoadConfig:
@@ -112,6 +114,7 @@ class LoadConfig:
             min_service_minutes=float(data.get(CONF_MIN_SERVICE, DEFAULT_MIN_SERVICE)),
             controlled_entity=data.get(CONF_CONTROLLED_ENTITY),
             allow_solar=bool(data.get(CONF_ALLOW_SOLAR, True)),
+            allow_mid_slot_start=bool(data.get(CONF_ALLOW_MID_SLOT_START, False)),
             coexist=bool(data.get(CONF_COEXIST, DEFAULT_COEXIST)),
             draw_kw=(float(data[CONF_DRAW_KW]) if data.get(CONF_DRAW_KW) is not None else None),
             priority=int(data.get(CONF_PRIORITY, DEFAULT_PRIORITY)),
@@ -174,8 +177,9 @@ def build_load_params(
         window = (now, horizon_end)
         if cfg.earliest is not None or cfg.deadline is not None:
             daily = resolve_window(now, cfg.earliest, cfg.deadline)
-            start, end = max(window[0], daily[0]), min(window[1], daily[1])
-            window = (start, end) if start < end else (start, start)
+            start = daily[0].astimezone(UTC)
+            end = min(horizon_end.astimezone(UTC), daily[1].astimezone(UTC))
+            window = (start, max(start, end))
     else:
         window = resolve_window(now, cfg.earliest, cfg.deadline)
     # Multi-run sequential: subtracting delivered from the per-run block shrank
@@ -189,7 +193,8 @@ def build_load_params(
         total = target_minutes * max(1, cfg.runs_per_day)
     # Before the window opens (window[0] > now) the run in progress isn't one the
     # plan can continue — its first period can't start now.
-    running = running_minutes if window[0] <= now < window[1] else 0.0
+    window = (window[0].astimezone(UTC), window[1].astimezone(UTC))
+    running = running_minutes if window[0] <= now.astimezone(UTC) < window[1] else 0.0
     # Measured to the window start: a window opening later is that much further
     # from the stop.
     stopped = None
@@ -208,6 +213,8 @@ def build_load_params(
         draw_kw=draw_kw,
         solar_enabled=solar_enabled,
         runs_per_day=cfg.runs_per_day,
+        allow_mid_slot_start=cfg.allow_mid_slot_start
+        and cfg.mode is not ScheduleMode.NON_SEQUENTIAL,
         min_separation_minutes=cfg.min_separation_minutes,
         min_run_minutes=cfg.min_run_minutes,
         min_off_minutes=cfg.min_off_minutes,
@@ -234,4 +241,4 @@ def _min_service_by(
     if cfg.min_service_minutes - delivered_minutes <= 0:
         return None
     day_end = datetime.combine(now.date() + timedelta(days=1), time.min, tzinfo=now.tzinfo)
-    return min(day_end, window[1])
+    return min(day_end.astimezone(UTC), window[1])

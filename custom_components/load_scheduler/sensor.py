@@ -8,6 +8,7 @@ needs in one entity.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
@@ -111,6 +112,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
             self._static_attrs = self._serialize_static(plan)
         static = self._static_attrs
         return {
+            **self.coordinator.actuator.decision_attributes(self._subentry_id),
             "periods": static["periods"],
             "running": active is not None,
             # Actual controlled-entity / element state, for the card's dot:
@@ -121,10 +123,17 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
             "current_period_end": dt_util.as_local(active.end).isoformat() if active else None,
             "target_minutes": plan.target_minutes,
             "enabled": plan.enabled,
-            "status": plan.error or ("disabled" if not plan.enabled else "ok"),
+            "status": plan.error
+            or (
+                "disabled"
+                if not plan.enabled and not (plan.boost_until and now < plan.boost_until)
+                else "ok"
+            ),
             # Rationale the diagnostic card renders: how the target was reduced by
             # what already ran today, what got scheduled, and the rough cost.
             "delivered_minutes": round(plan.delivered_minutes, 1),
+            "delivery_source": plan.delivery_source,
+            "delivery_provisional": plan.delivery_provisional,
             "remaining_minutes": round(plan.remaining_minutes, 1),
             "min_service_remaining": round(plan.min_service_remaining, 1),
             "scheduled_minutes": round(plan.scheduled_minutes, 1),
@@ -174,6 +183,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
                 "earliest": cfg.earliest.isoformat() if cfg.earliest else None,
                 "deadline": cfg.deadline.isoformat() if cfg.deadline else None,
                 "allow_solar": cfg.allow_solar,
+                "allow_mid_slot_start": cfg.allow_mid_slot_start,
                 "coexist": cfg.coexist,
                 "draw_kw": cfg.draw_kw,
                 "temp_min": cfg.temp_min if cfg.temp_entity else None,
@@ -194,7 +204,8 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
         heating: bool | None = None
         if cfg.controlled_entity:
             st = self.coordinator.hass.states.get(cfg.controlled_entity)
-            controlled_on = st is not None and st.state == "on"
+            if st is not None and st.state in ("on", "off"):
+                controlled_on = st.state == "on"
         if cfg.feedback_entity:
             fb = self.coordinator.hass.states.get(cfg.feedback_entity)
             if fb is not None and fb.state not in ("unknown", "unavailable"):
@@ -204,9 +215,11 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
                     watts = power_to_watts(
                         float(fb.state), fb.attributes.get("unit_of_measurement")
                     )
-                    heating = watts >= cfg.feedback_idle_w
+                    if math.isfinite(watts):
+                        heating = watts >= cfg.feedback_idle_w
                 except (TypeError, ValueError):
-                    heating = fb.state in ("on", "heating")
+                    if fb.state in ("on", "heating", "off", "idle"):
+                        heating = fb.state in ("on", "heating")
         return controlled_on, heating
 
     @callback
@@ -264,6 +277,11 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        self.async_on_remove(
+            self.coordinator.actuator.async_listen_decision(
+                self._subentry_id, self.async_write_ha_state
+            )
+        )
         self._schedule_next_boundary()
         cfg = self.coordinator.load_config(self._subentry_id)
         watch = [e for e in (cfg.controlled_entity, cfg.feedback_entity) if e]

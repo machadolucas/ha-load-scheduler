@@ -35,6 +35,8 @@ SUBENTRY_TYPE_LOAD = "load"
 CONF_MODE = "mode"
 CONF_TARGET_TYPE = "target_type"
 CONF_TARGET_MINUTES = "target_minutes"
+CONF_TARGET_REVISION = "target_revision"
+CONF_DECISION_HISTORY = "decision_history"
 CONF_DELIVERED_ENTITY = "delivered_entity"
 
 # Target types.
@@ -54,6 +56,7 @@ CONF_MIN_SERVICE = "min_service_minutes"
 CONF_CONTROLLED_ENTITY = "controlled_entity"
 CONF_FAILSAFE_START = "failsafe_start"
 CONF_ALLOW_SOLAR = "allow_solar"
+CONF_ALLOW_MID_SLOT_START = "allow_mid_slot_start"
 # Coexist (top-up) mode: the scheduler only ever switches the load ON (cheap
 # hours / solar / safety floor / min-service) and only switches OFF runs it
 # started itself — it never turns off a run an external control (a comfort

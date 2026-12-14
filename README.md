@@ -90,8 +90,9 @@ exposes simple knobs.
 - **Predictor-friendly** — the target is a writable `number` entity, so an
   external model can push a predicted value; per-run events and the optional
   "delivered today" sensor give it signals to learn from.
-- **Compact dashboard card** (bundled) showing upcoming runs (run history via
-  Home Assistant's built-in History card for now).
+- **Bundled dashboard cards** show the plan, the decision behind the relay
+  request, its expiry when known, and any command awaiting confirmation.
+  They distinguish a missing relay from a confirmed stop.
 - **Backs up with Home Assistant** — all config + state lives in the config
   entry and `.storage/`.
 
@@ -120,10 +121,27 @@ Each load exposes a `binary_sensor` (running), a merged `schedule` sensor (next
 start + the upcoming periods), a `number` (target), an `enabled` switch and a
 `boost` button; the hub exposes one shared `calendar`.
 
+## Scheduling and troubleshooting
+
+- Enter a runtime target in minutes or an energy target in kWh. For example,
+  15 kWh at 10 kW takes 90 minutes. Reconfiguring a load displays its current
+  target, including changes made through its number entity. Existing stored
+  minutes keep their meaning on upgrade.
+- Sequential scheduling fits as many requested cycles as possible while
+  respecting separation and the daily minimum, then minimizes cost.
+  **Allow sequential starts within a price slot** is off by default. Enable it
+  to also consider cycles ending on a tariff or window boundary.
+- Each relay can have one controlling load across all hubs. Informational
+  loads can share it. Stop a running load and wait for confirmation before
+  reassigning or removing it. Home Assistant Repairs flags existing conflicts
+  and removals where the previous relay could not be confirmed off.
+- The diagnostic card reports how today's runtime was measured. A provisional
+  estimate can include relay time while feedback was missing. The hub's
+  optional decision history keeps up to 20 changes per load in memory
+  until reload or restart. Download integration diagnostics to see them.
+
 ## Planned
 
-- A bespoke run-history view in the card (today the built-in History card over
-  the `…_running` binary sensors covers it).
 - HACS default-store submission (brands entry + screenshots).
 
 See [`CLAUDE.md`](CLAUDE.md) and [`docs/`](docs/) for architecture and design

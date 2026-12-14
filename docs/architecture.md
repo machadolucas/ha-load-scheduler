@@ -46,6 +46,7 @@ solar entity ─┘ solar_source + baseline → excess ───┤
 | `competing.py` | Pure competing-controller verdict: burst / same-local-time recurrence over a decaying 7-day log of foreign flips | no |
 | `boost.py` | Pure relative boost-end calculation and bounds | no |
 | `coordinator.py` | Read sources, allocate solar by priority, run engine per load, repairs, statistics baseline | yes |
+| `relay_binding.py` | Check ownership across hubs, follow renames and release removed loads | yes |
 | `actuation.py` | Resolve desired state (override → safety → buy-price keep-on → plan → divert), drive controlled entities, restart catch-up | yes |
 | `persistence.py` | `Store` for runtime (target/enabled/boost) | yes |
 | `config_flow.py` | Hub flow + per-load subentry wizard (+ reconfigure) | yes |
@@ -89,11 +90,24 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   minutes on runtime that has already elapsed, or runs past the deadline. Its
   `excess_kwh` is scaled by the same fraction, which leaves the solar blend in
   `effective_cost` unchanged.
-- **Contiguous runs are scanned in minutes, not slot counts.** The forecast mixes
-  resolutions (quarter-hourly day-ahead, hourly predictor slots beyond it), so
-  `_best_block` walks forward accumulating real minutes and weights each slot's
-  cost by the minutes taken from it. A slot-count block size or an unweighted
-  cost sum compares an hour against a quarter-hour as if they were equal.
+- **Sequential cycles** are placed together using dynamic programming.
+  The planner ranks same-day minimum service first, then total minimum
+  service, completed cycles, delivered minutes and price. Prefix sums
+  price contiguous spans in real minutes. A gap in coverage breaks a span.
+  The optional `allow_mid_slot_start` adds candidates ending on boundaries.
+  An already running cycle keeps its existing end and its remaining
+  discretionary minutes still have to meet the cap. The coordinator sends
+  multi-cycle plans to a worker to keep the HA event loop responsive.
+- **Tariffs** must be finite and disjoint. The first row at a duplicate
+  start takes precedence. Distinct overlapping intervals invalidate the
+  feed. Missing ends use the dominant cadence, bounded by the next row.
+  Explicit ends avoid ambiguity in sparse feeds. Sell intervals split buy
+  intervals at their own boundaries. Unavailable and stale sensors cannot
+  supply fresh prices. The keep-on rule only uses a live published slot.
+- **Local times** resolve to the next real deadline across either fold.
+  A skipped wall time advances to the first valid minute. A fixed failsafe
+  runs once per local date at the first occurrence. A rolling day lasts
+  24 elapsed hours.
 - **`min_run_minutes` shapes selection, not clean-up.** With it set, a
   non-sequential load buys whole runs (`_plan_runs`) instead of scattered slots:
   one `min_run` at a time, the last absorbing the remainder so the target is
@@ -112,11 +126,15 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   non-sequential planning only the floor's own minutes of a slot are exempt.
 - **Multi-run sequential** (`runs_per_day > 1`) subtracts delivered from the
   day's total (runs × target) and re-splits the rest into whole runs.
-- **Runtime state** (target / enabled / boost) lives in the `Store` (source of
-  truth, in backups); entities are views/setters over it.
+- **Runtime state** includes the target in minutes, enable flag, boost,
+  manual hold, pending stop and relay ownership. The outgoing coordinator
+  saves its last snapshot before reload. A wizard target revision prevents
+  older saved values from undoing an edit. The registry ID binds control to
+  the original relay across renames. A delayed ON following a cancellation
+  stays owned until stopped, explicitly overridden or timed out.
 - **Boost adjustments** shift the current UTC end by a signed minute delta
-  (`boost.py` validates the proposed end). The coordinator mutates runtime
-  before awaiting a refresh so concurrent relative changes accumulate. The
+  (`boost.py` validates the proposed end). The service checks every target
+  against one timestamp before committing the group and refreshing each hub. The
   cards queue adjustments and use response timestamps to reject delayed state
   events. Explicit cancel is active-only and idempotent; the button entity
   retains its start/cancel toggle behavior.
@@ -155,8 +173,10 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   turn_off is retried rather than disowned. When a coexist load *is* left on unowned outside every period for
   `UNOWNED_RUN_HOURS`, the `unowned_run` repair says so, because nothing else
   will ever switch it off.
-- **Solar excess** = forecast PV − baseline; allocated to loads highest-priority
-  first against a shared residual so no kWh is double-counted.
+- **Solar excess** is forecast PV less baseline. A shared timeline starts
+  at the current instant and splits at price, forecast and run boundaries.
+  Higher-priority loads consume only the energy available during their runs.
+  A brief surplus cannot pay for earlier grid minutes in the same quarter.
 - **Real-time divert** (pure decision in `divert.py`). With a **predicted
   end-of-interval net** sensor configured (accumulated-so-far + live power
   extrapolated over the minutes left), it drives both engage and shed off that
@@ -191,10 +211,18 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   the recorder: the feedback element's (or controlled entity's) on-time since
   local midnight (`async_refresh_delivered`, throttled ~2 min). It counts heating
   regardless of who started it and resets daily, so no external sensor is needed.
+  The measurement merges feedback and relay histories in time order. Power
+  below the idle threshold counts as zero. Only gaps use relay state, and
+  the result is marked provisional. Feedback availability changes trigger a
+  batched remeasurement. Ordinary power samples leave the cache intact.
   Because that reset is the accounting boundary, `LoadParams.min_service_by`
   (the next local midnight) holds the **min-service floor** to the day it
   protects: guaranteed minutes prefer slots finishing before it, falling back to
   the rest of the window only rather than going unmet.
+- **Actuator status** publishes `decision_rule`, `decision_until`,
+  `requested_state`, `observed_state` and `pending_command` directly from
+  reconciliation, including state changes between plans. The optional
+  `decision_history` is bounded to 20 rule changes per load in diagnostics.
 - **Schedule rationale** — the per-load `LoadPlan` also captures the planning
   math the coordinator would otherwise discard (`delivered_minutes`,
   `remaining_minutes`, `min_service_remaining`, `boost_until`, `solar_enabled`,

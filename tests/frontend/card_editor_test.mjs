@@ -436,18 +436,20 @@ console.log("activity timeline");
       const t0 = sorted[i];
       const t1 = sorted[i + 1];
       if (t1 <= t0) continue;
-      const on = valAt(ctrl, t0) === "on";
-      let status;
-      if (!on) status = "off";
-      else if (info.mode === "basic") status = "on";
-      else if (fb) {
-        const v = valAt(fb, t0);
-        const p = parseFloat(v);
-        if (!isNaN(p)) status = p >= info.idleW ? "heating" : "idle";
-        else if (v === "on" || v === "heating") status = "heating";
-        else if (v === "off") status = "idle";
-        else status = "heating";
-      } else status = "heating";
+      const relay = valAt(ctrl, t0);
+      let status = "unknown";
+      if (relay === "off") {
+        status = "off";
+      } else if (relay === "on") {
+        status = "on";
+        if (info.mode === "scheduler" && fb) {
+          const v = valAt(fb, t0);
+          const p = parseFloat(v);
+          if (Number.isFinite(p)) status = p >= info.idleW ? "heating" : "idle";
+          else if (v === "on" || v === "heating") status = "heating";
+          else if (v === "off") status = "idle";
+        }
+      }
       const last = segs[segs.length - 1];
       if (last && last.status === status) last.end = t1;
       else segs.push({ start: t0, end: t1, status });
@@ -503,6 +505,15 @@ console.log("activity timeline");
     tiny("mW") === "idle" && tiny("MW") === "heating",
     "mW and MW are not confused (case-sensitive units)",
   );
+
+  const history = card._buildSegments(
+    100, 400,
+    [{ t: 200, state: "on" }, { t: 300, state: "off" }],
+    [{ t: 100, state: "unavailable" }],
+    { idleW: 50, mode: "scheduler" },
+  );
+  check(history.map((s) => s.status).join(",") === "unknown,on,off",
+    "missing relay history is unknown and missing feedback only establishes that the relay was on");
 }
 
 console.log("diagnostic narration");
@@ -554,6 +565,85 @@ console.log("diagnostic narration");
   check(!render({ current_buy_price: null }).includes("keeps the load powered regardless"), "missing buy price never claims keep-on");
   check(!render({ current_buy_price: 0.01 }).includes("keeps the load powered regardless"), "above threshold resumes normal rationale");
   check(!render({ enabled: false }).includes("keeps the load powered regardless"), "disabled load never claims keep-on");
+}
+
+
+console.log("scheduler decisions and relay state");
+{
+  const id = "sensor.a_schedule";
+  const base = deviceHass(60);
+  const boostUntil = new Date(Date.now() + 60 * 60000).toISOString();
+  const attrs = {
+    ...base.states[id].attributes,
+    enabled: false,
+    status: "disabled",
+    running: true,
+    rationale: { boost: true },
+    boost_until: boostUntil,
+    decision_rule: "boost",
+    decision_until: boostUntil,
+    requested_state: "on",
+    observed_state: "unknown",
+    pending_command: null,
+    delivery_source: "mixed",
+    delivery_provisional: true,
+  };
+  const makeHass = (extra) => withState(base, id, {
+    state: "unknown", attributes: { ...attrs, ...extra },
+  });
+
+  const compact = new (registry.get("load-scheduler-card"))();
+  compact.isConnected = false;
+  compact.setConfig({ entities: [id] });
+  compact._selected = id;
+  compact._timelineHtml = () => "";
+  compact.hass = makeHass();
+  const compactHtml = () => compact.children[0].innerHTML;
+  check(compactHtml().includes("Boost · Relay unknown") && compactHtml().includes("Requested on"),
+    "the compact card shows the boost decision and unknown relay even with scheduling disabled");
+  check(compactHtml().includes('class="toggle unknown"') && !compactHtml().includes('data-action="toggle"'),
+    "the tile does not treat an unknown relay as a confirmed off state");
+
+  compact.hass = makeHass({ observed_state: "on", heating: null, delivery_source: "unavailable" });
+  check(compactHtml().includes('class="toggle on"') && !compactHtml().includes('class="toggle heating"'),
+    "recovered on state updates the tile and absent power feedback does not claim heating");
+  check(compactHtml().includes('<span class="lv">—</span>'), "unavailable delivered measurement is not displayed as zero");
+
+  const diag = new (registry.get("load-scheduler-diagnostic-card"))();
+  diag.isConnected = false;
+  diag.setConfig({ entities: [id] });
+  diag._expanded.add(id);
+  diag.hass = makeHass();
+  const diagHtml = () => diag.children[0].innerHTML;
+  check(diagHtml().includes('class="when">Boost<') && diagHtml().includes('class="dot unknown"'),
+    "diagnostics give the boost priority over disabled scheduling and show the unknown relay");
+  check(diagHtml().includes("Requested on · Relay unknown · Until ") && !diagHtml().includes("Running now because"),
+    "diagnostics distinguish the requested boost from the actual relay and show expiry");
+  check(diagHtml().includes("Load feedback and relay history · provisional"),
+    "diagnostics show the measurement source and provisional status");
+
+  diag.hass = makeHass({ decision_rule: "stop", requested_state: "off", observed_state: "on",
+    pending_command: "off", heating: true });
+  check(diagHtml().includes("Stop requested") && diagHtml().includes("Requested off · Relay on · Off command pending")
+    && diagHtml().includes('class="dot heating"'),
+    "a pending OFF command keeps showing the relay on until the relay confirms");
+  diag.hass = makeHass({ decision_rule: "temperature", observed_state: "on", heating: false });
+  check(diagHtml().includes("Temperature protection") && diagHtml().includes('class="dot idle"'),
+    "cold protection is the deciding rule even when the thermostat draws no power");
+  diag.hass = makeHass({ decision_rule: "manual_hold", requested_state: null, observed_state: "off",
+    current_buy_price: 0, enabled: true, config: { ...attrs.config, keep_on_price: 0 } });
+  check(diagHtml().includes("Manual hold") && diagHtml().includes("No relay change requested · Relay off")
+    && !diagHtml().includes("keep-on threshold"), "a cheap price cannot claim control during a manual hold");
+  diag.hass = makeHass({ decision_rule: "keep_on_price", observed_state: "off", pending_command: "on",
+    current_buy_price: 0, enabled: true, config: { ...attrs.config, keep_on_price: 0 } });
+  check(diagHtml().includes("Low buy price") && diagHtml().includes("keep-on threshold")
+    && diagHtml().includes("Requested on · Relay off · On command pending"),
+    "a buy-price decision can be active while the relay still reports off");
+
+  diag.hass = makeHass({ decision_rule: undefined, observed_state: undefined, active: true, heating: true,
+    pending_command: undefined, delivery_source: undefined });
+  check(diagHtml().includes('class="when">Boost<') && diagHtml().includes('class="dot heating"'),
+    "an older schedule sensor remains usable with its boost timestamp and active flag");
 }
 
 

@@ -25,6 +25,7 @@ from homeassistant.helpers import selector
 
 from . import price_source
 from .const import (
+    CONF_ALLOW_MID_SLOT_START,
     CONF_ALLOW_SOLAR,
     CONF_BASELINE_ENTITY,
     CONF_BUY_PRICE_ENTITY,
@@ -32,6 +33,7 @@ from .const import (
     CONF_CONSUMPTION_BASELINE_W,
     CONF_CONTROLLED_ENTITY,
     CONF_DEADLINE,
+    CONF_DECISION_HISTORY,
     CONF_DELIVERED_ENTITY,
     CONF_DRAW_KW,
     CONF_EARLIEST,
@@ -59,6 +61,7 @@ from .const import (
     CONF_SELL_THRESHOLD,
     CONF_SOLAR_FORECAST_ENTITY,
     CONF_TARGET_MINUTES,
+    CONF_TARGET_REVISION,
     CONF_TARGET_TYPE,
     CONF_TEMP_ENTITY,
     CONF_TEMP_MIN,
@@ -80,11 +83,14 @@ from .const import (
     MODE_SEQUENTIAL,
     SUBENTRY_TYPE_LOAD,
     TARGET_MAX,
+    TARGET_MAX_KWH,
     TARGET_MIN,
     TARGET_STEP,
     TARGET_TYPE_KWH,
     TARGET_TYPE_RUNTIME,
 )
+from .persistence import RuntimeStore
+from .relay_binding import actuating_relay, async_relay_is_assigned
 
 _SENSOR = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
 
@@ -124,6 +130,9 @@ def _hub_schema(defaults: dict) -> vol.Schema:
     return vol.Schema(
         {
             vol.Optional(CONF_NAME, default=defaults.get(CONF_NAME, DEFAULT_NAME)): str,
+            vol.Optional(
+                CONF_DECISION_HISTORY, default=defaults.get(CONF_DECISION_HISTORY, False)
+            ): selector.BooleanSelector(),
             vol.Required(
                 CONF_BUY_PRICE_ENTITY, description=suggest(CONF_BUY_PRICE_ENTITY)
             ): _SENSOR,
@@ -224,7 +233,11 @@ def _load_schema(defaults: dict) -> vol.Schema:
             vol.Required(
                 CONF_TARGET_MINUTES,
                 default=defaults.get(CONF_TARGET_MINUTES, DEFAULT_TARGET_MINUTES),
-            ): _minutes_selector(),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=TARGET_MIN, max=TARGET_MAX, step="any", mode=selector.NumberSelectorMode.BOX
+                )
+            ),
             vol.Optional(
                 CONF_EARLIEST, description=suggest(CONF_EARLIEST)
             ): selector.TimeSelector(),
@@ -250,6 +263,9 @@ def _load_schema(defaults: dict) -> vol.Schema:
                     min=1, max=10, step=1, mode=selector.NumberSelectorMode.BOX
                 )
             ),
+            vol.Optional(
+                CONF_ALLOW_MID_SLOT_START, default=defaults.get(CONF_ALLOW_MID_SLOT_START, False)
+            ): selector.BooleanSelector(),
             vol.Optional(
                 CONF_MIN_SEPARATION, description=suggest(CONF_MIN_SEPARATION)
             ): _minutes_selector(maximum=720),
@@ -436,8 +452,45 @@ class LoadSubentryFlowHandler(ConfigSubentryFlow):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
-        self._defaults = dict(self._get_reconfigure_subentry().data)
+        entry = self._get_entry()
+        sub = self._get_reconfigure_subentry()
+        self._defaults = dict(sub.data)
+        minutes = sub.data.get(CONF_TARGET_MINUTES, DEFAULT_TARGET_MINUTES)
+        if (coordinator := getattr(entry, "runtime_data", None)) is not None:
+            minutes = coordinator.runtime_for(sub.subentry_id).target_minutes
+        else:
+            saved = (await RuntimeStore(self.hass, entry.entry_id).async_load()).get(
+                sub.subentry_id, {}
+            )
+            if saved.get(CONF_TARGET_REVISION, 0) == sub.data.get(CONF_TARGET_REVISION, 0):
+                minutes = saved.get("target_minutes", minutes)
+        if sub.data.get(CONF_TARGET_TYPE) == TARGET_TYPE_KWH and sub.data.get(CONF_DRAW_KW):
+            minutes = round(minutes / 60 * sub.data[CONF_DRAW_KW], 6)
+        self._defaults[CONF_TARGET_MINUTES] = minutes
         return await self.async_step_init(user_input)
+
+    def _store_target(self, data: dict) -> None:
+        """Convert once on submit. A name-only edit must not reset a live override."""
+        energy = data.get(CONF_TARGET_TYPE) == TARGET_TYPE_KWH
+        if not self._is_new:
+            previous = self._get_reconfigure_subentry().data
+            revision = previous.get(CONF_TARGET_REVISION, 0)
+            same = (
+                data[CONF_TARGET_MINUTES] == self._defaults[CONF_TARGET_MINUTES]
+                and data.get(CONF_TARGET_TYPE, DEFAULT_TARGET_TYPE)
+                == previous.get(CONF_TARGET_TYPE, DEFAULT_TARGET_TYPE)
+                and (not energy or data.get(CONF_DRAW_KW) == previous.get(CONF_DRAW_KW))
+            )
+            if same:
+                data[CONF_TARGET_MINUTES] = previous.get(
+                    CONF_TARGET_MINUTES, DEFAULT_TARGET_MINUTES
+                )
+                if revision:
+                    data[CONF_TARGET_REVISION] = revision
+                return
+            data[CONF_TARGET_REVISION] = revision + 1
+        if energy:
+            data[CONF_TARGET_MINUTES] = data[CONF_TARGET_MINUTES] / data[CONF_DRAW_KW] * 60
 
     def _validate(self, data: dict) -> dict[str, str]:
         """Field errors for a load's settings (empty when valid)."""
@@ -445,33 +498,60 @@ class LoadSubentryFlowHandler(ConfigSubentryFlow):
         keep_on_price = data.get(CONF_KEEP_ON_PRICE)
         if keep_on_price is not None and not isfinite(keep_on_price):
             errors[CONF_KEEP_ON_PRICE] = "invalid_keep_on_price"
-        controlled = data.get(CONF_CONTROLLED_ENTITY)
-        if controlled and data.get(CONF_MODE) != MODE_INFORMATIONAL:
-            # Two actuating loads on one switch fight each other: each reads the
-            # other's commands as manual overrides (backing off, cancelling
-            # boosts), and each load's ownership of the run is meaningless.
-            own_id = None if self._is_new else self._get_reconfigure_subentry().subentry_id
-            for sid, sub in self._get_entry().subentries.items():
-                if (
-                    sid != own_id
-                    and sub.subentry_type == SUBENTRY_TYPE_LOAD
-                    and sub.data.get(CONF_CONTROLLED_ENTITY) == controlled
-                    and sub.data.get(CONF_MODE) != MODE_INFORMATIONAL
-                ):
-                    errors[CONF_CONTROLLED_ENTITY] = "controlled_entity_in_use"
-                    break
-        if data.get(CONF_TARGET_TYPE) == TARGET_TYPE_KWH and not data.get(CONF_DRAW_KW):
+        if controlled := actuating_relay(data):
+            except_load = None
+            if not self._is_new:
+                except_load = (
+                    self._get_entry().entry_id,
+                    self._get_reconfigure_subentry().subentry_id,
+                )
+            if async_relay_is_assigned(self.hass, controlled, except_load=except_load):
+                errors[CONF_CONTROLLED_ENTITY] = "controlled_entity_in_use"
+        energy = data.get(CONF_TARGET_TYPE) == TARGET_TYPE_KWH
+        target = data[CONF_TARGET_MINUTES]
+        if not isfinite(target) or (
+            energy and target > TARGET_MAX_KWH and target != self._defaults.get(CONF_TARGET_MINUTES)
+        ):
+            errors[CONF_TARGET_MINUTES] = "invalid_target"
+        if energy and (not data.get(CONF_DRAW_KW) or not isfinite(data[CONF_DRAW_KW])):
             # kWh is converted to run time at the load's draw; without one the
             # target silently degrades to minutes.
             errors[CONF_DRAW_KW] = "draw_required_for_kwh"
         return errors
 
+    async def _async_relay_handover_blocked(self, data: dict) -> bool:
+        if self._is_new:
+            return False
+        subentry = self._get_reconfigure_subentry()
+        previous = actuating_relay(subentry.data)
+        if previous is None or previous == actuating_relay(data):
+            return False
+
+        entry = self._get_entry()
+        sid = subentry.subentry_id
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None:
+            # Even an unloaded hub can still own a run. Recheck live runtime
+            # after loading the snapshot, in case the hub started meanwhile.
+            saved = (await RuntimeStore(self.hass, entry.entry_id).async_load()).get(sid, {})
+            coordinator = getattr(entry, "runtime_data", None)
+            if coordinator is None:
+                return bool(saved.get("driven") or saved.get("control", {}).get("stop"))
+        if coordinator.actuator is not None:
+            return coordinator.actuator.blocks_relay_handover(sid)
+        runtime = coordinator.runtime.get(sid)
+        return runtime is not None and runtime.driven
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             data = _clean(user_input)
+            handover_blocked = await self._async_relay_handover_blocked(data)
             errors = self._validate(data)
+            if handover_blocked:
+                errors["base"] = "controlled_entity_active"
             if not errors:
+                self._store_target(data)
                 if self._is_new:
                     return self.async_create_entry(title=data[CONF_NAME], data=data)
                 return self.async_update_and_abort(

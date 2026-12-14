@@ -257,6 +257,64 @@ async def test_load_config_is_cached_per_subentry(hass: HomeAssistant) -> None:
     assert coord.load_config(sid) is coord.load_config(sid)
 
 
+async def test_unavailable_prices_cannot_start_load_from_retained_attributes(hass):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    now = dt_util.utcnow().replace(second=0, microsecond=0)
+    attrs = {"data_today": _slots(now, 24, 0.05)}
+    hass.states.async_set("switch.heater", "off")
+    hass.states.async_set("sensor.prices", "unavailable", attrs)
+    entry = await _setup(hass, {}, {**LOAD, "controlled_entity": "switch.heater"})
+    coord = entry.runtime_data
+    assert not on and coord.current_buy_price(now) is None
+    assert coord._last_good_at is None
+    assert next(iter(coord.data.values())).error == ERROR_AWAITING_PRICES
+    hass.states.async_set("sensor.prices", "ok", attrs)
+    await coord.async_refresh()
+    last = coord._last_good_at
+    assert coord.current_buy_price(now) == 0.05
+    hass.states.async_set("sensor.prices", "unavailable", attrs)
+    await coord.async_refresh()
+    assert coord.current_buy_price(now) is None
+    assert coord._last_good_at == last and next(iter(coord.data.values())).periods
+    coord._last_good_at -= timedelta(seconds=PRICE_DROPOUT_GRACE_S + 1)
+    await coord.async_refresh()
+    assert not next(iter(coord.data.values())).periods
+
+
+async def test_sequential_cap_and_separation_with_multiple_cycles(hass, freezer):
+    freezer.move_to("2026-06-05 12:00:00+00:00")
+    now = dt_util.utcnow()
+    prices = [
+        _slots(now + timedelta(minutes=15 * i), 1, cost, minutes=15)[0]
+        for i, cost in enumerate([0.40, 0, 0, 0.20, 0.20])
+    ]
+    hass.states.async_set("sensor.prices", "ok", {"data_today": prices})
+    entry = await _setup(
+        hass,
+        {},
+        {
+            **LOAD,
+            "mode": "sequential",
+            "target_minutes": 30,
+            "min_separation_minutes": 15,
+            "price_cap": 0.30,
+            "runs_per_day": 2,
+        },
+    )
+    periods = next(iter(entry.runtime_data.data.values())).periods
+    assert [(p.start, p.minutes) for p in periods] == [(now, 30), (now + timedelta(minutes=45), 30)]
+
+
+async def test_stale_extension_does_not_replace_published_prices(hass):
+    now = dt_util.utcnow()
+    hass.states.async_set("sensor.prices", "ok", {"data_today": _slots(now, 2, 0.3)})
+    hass.states.async_set(
+        "sensor.forecast", "ok", {"stale": True, "data_today": _slots(now, 4, 0.01)}
+    )
+    entry = await _setup(hass, {"forecast_price_entity": "sensor.forecast"}, LOAD)
+    assert [s.buy for s in entry.runtime_data._price_slots()] == [0.3, 0.3]
+
+
 async def test_brief_price_dropout_keeps_the_plan_not_the_failsafe(hass: HomeAssistant) -> None:
     # 2026-11-17 00:08: the price entity was unavailable for ~10 s; the failsafe
     # window (00:00) was open, so the heater ran 8 s. The last good prices must

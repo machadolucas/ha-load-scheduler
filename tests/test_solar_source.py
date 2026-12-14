@@ -13,7 +13,7 @@ from _load_scheduler_unit import solar_source as ss
 from _load_scheduler_unit.engine import Slot
 
 
-def _solcast(powers_kw: list[float], t0: datetime) -> dict:
+def _solcast(powers_kw: list[float | str], t0: datetime) -> dict:
     return {
         "detailedForecast": [
             {"period_start": (t0 + timedelta(minutes=30 * i)).isoformat(), "pv_estimate": p}
@@ -128,3 +128,24 @@ def test_missing_estimate_is_a_gap_not_the_previous_period_stretched():
     periods = ss.parse_solar(attrs)
     assert periods[0].end == t0 + timedelta(minutes=30)
     assert periods[1].start == t0 + timedelta(minutes=60)
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf"), "NaN"])
+def test_nonfinite_power_is_a_forecast_gap(invalid):
+    t0 = datetime(2026, 6, 17, 9, tzinfo=UTC)
+    periods = ss.parse_solar(_solcast([2.0, invalid, 3.0], t0))
+    assert [(p.start, p.end, p.power_kw) for p in periods] == [
+        (t0, t0 + timedelta(minutes=30), 2.0),
+        (t0 + timedelta(minutes=60), t0 + timedelta(minutes=90), 3.0),
+    ]
+
+
+def test_merge_overlapping_forecast_windows_counts_production_once():
+    t0 = datetime(2026, 6, 17, 9, tzinfo=UTC)
+    today = ss.parse_solar(_solcast([2.0], t0))
+    later = ss.parse_solar(_solcast([3.0], t0 + timedelta(minutes=15)))
+    merged = ss.merge_solar(today, later)
+    assert [(p.start, p.end, p.power_kw) for p in merged] == [
+        (t0, t0 + timedelta(minutes=30), 2.0),
+        (t0 + timedelta(minutes=30), t0 + timedelta(minutes=45), 3.0),
+    ]

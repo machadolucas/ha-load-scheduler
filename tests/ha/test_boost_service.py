@@ -48,7 +48,7 @@ def _price_attributes(cheap: tuple[int, ...], n: int = 24) -> dict:
     }
 
 
-async def _setup(hass: HomeAssistant) -> MockConfigEntry:
+async def _setup(hass: HomeAssistant, group=False) -> MockConfigEntry:
     """One load with nothing scheduled now, so any run must come from the boost."""
     hass.states.async_set("sensor.prices", "ok", _price_attributes(cheap=(20, 21)))
     hass.states.async_set(ENTITY, "off")
@@ -68,7 +68,19 @@ async def _setup(hass: HomeAssistant) -> MockConfigEntry:
                     "controlled_entity": ENTITY,
                 },
             )
-        ],
+        ]
+        + (
+            [
+                ConfigSubentryData(
+                    subentry_type=SUBENTRY_TYPE_LOAD,
+                    title="Second",
+                    unique_id=None,
+                    data={"name": "Second", "mode": "non_sequential", "target_minutes": 0},
+                )
+            ]
+            if group
+            else []
+        ),
     )
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -289,6 +301,42 @@ async def test_adjust_boost_service_rejects_nonfinite_or_zero(
         )
 
 
+async def test_group_adjustment_is_all_or_nothing(hass, freezer):
+    from unittest.mock import patch
+
+    async_mock_service(hass, "homeassistant", "turn_on")
+    async_mock_service(hass, "homeassistant", "turn_off")
+    entry = await _setup(hass, group=True)
+    hub = entry.runtime_data
+    sid, other = sorted(entry.subentries, key=lambda s: _device_id(hass, s))
+    end = dt_util.utcnow() + timedelta(minutes=20)
+    hub.runtime[sid].boost_until = end
+    with patch.object(hub, "async_refresh") as refresh:
+
+        async def change():
+            return await hass.services.async_call(
+                DOMAIN,
+                SERVICE_ADJUST_BOOST,
+                {"device_id": [_device_id(hass, s) for s in (sid, other)], "minutes": 5},
+                blocking=True,
+                return_response=True,
+            )
+
+        for invalid in [None, dt_util.utcnow() + timedelta(hours=24)]:
+            hub.runtime[other].boost_until = invalid
+            with pytest.raises(ServiceValidationError):
+                await change()
+            assert hub.runtime[sid].boost_until == end
+            assert hub.runtime[other].boost_until == invalid
+            refresh.assert_not_called()
+        hub.runtime[other].boost_until = end
+        response = await change()
+        assert response["boost_until"] == {
+            load: (end + timedelta(minutes=5)).isoformat() for load in [sid, other]
+        }
+        refresh.assert_awaited_once()
+
+
 async def test_adjust_boost_rejects_inactive_boost(hass: HomeAssistant) -> None:
     async_mock_service(hass, "homeassistant", "turn_on")
     async_mock_service(hass, "homeassistant", "turn_off")
@@ -359,18 +407,13 @@ async def test_adjust_and_cancel_reuse_target_resolver_for_dedup_and_invalid_ent
     await coordinator.async_boost(sid, 120)
     button_id = er.async_get(hass).async_get_entity_id("button", DOMAIN, f"{sid}_boost")
     called: list[tuple[str, float | None]] = []
-    real_adjust = coordinator.async_adjust_boost
+    before = coordinator.runtime[sid].boost_until
     real_stop = coordinator.async_stop_boost
-
-    async def spy_adjust(load_id: str, minutes: float):
-        called.append((load_id, minutes))
-        return await real_adjust(load_id, minutes)
 
     async def spy_stop(load_id: str):
         called.append((load_id, None))
         await real_stop(load_id)
 
-    coordinator.async_adjust_boost = spy_adjust
     coordinator.async_stop_boost = spy_stop
     await hass.services.async_call(
         DOMAIN,
@@ -378,14 +421,14 @@ async def test_adjust_and_cancel_reuse_target_resolver_for_dedup_and_invalid_ent
         {"device_id": _device_id(hass, sid), "entity_id": button_id, "minutes": 5},
         blocking=True,
     )
-    assert called == [(sid, 5)]
+    assert coordinator.runtime[sid].boost_until == before + timedelta(minutes=5)
     await hass.services.async_call(
         DOMAIN,
         SERVICE_CANCEL_BOOST,
         {"device_id": _device_id(hass, sid), "entity_id": button_id},
         blocking=True,
     )
-    assert called == [(sid, 5), (sid, None)]
+    assert called == [(sid, None)]
 
     for service, data in (
         (SERVICE_ADJUST_BOOST, {"entity_id": "input_boolean.not_a_load", "minutes": 5}),

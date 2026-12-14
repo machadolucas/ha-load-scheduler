@@ -117,6 +117,29 @@ def test_dst_fall_back_overnight_anchors_and_is_eleven_hours_real():
     assert _real_elapsed(start, end) == timedelta(hours=11)
 
 
+@pytest.mark.parametrize(("minute", "fold", "expected"), [(5, 0, 0), (40, 0, 1), (5, 1, 1)])
+def test_repeated_deadline_is_in_the_future(minute, fold, expected):
+    now = datetime(2026, 10, 25, 3, minute, tzinfo=HEL, fold=fold)
+    end = windows.next_time(now, time(3, 30))
+    start, deadline = resolve_window(now, time(3, 10), time(3, 30))
+    assert end.fold == deadline.fold == start.fold == expected
+    assert _real_elapsed(now, end) > timedelta(0)
+    assert _real_elapsed(start, deadline) == timedelta(minutes=20)
+
+
+def test_skipped_time_moves_to_start_of_valid_hour():
+    now = datetime(2026, 3, 29, 2, 45, tzinfo=HEL)
+    end = windows.next_time(now, time(3, 30))
+    assert end == datetime(2026, 3, 29, 4, tzinfo=HEL)
+    assert _real_elapsed(now, end) == timedelta(minutes=15)
+
+
+@pytest.mark.parametrize("month, day", [(3, 29), (10, 25)])
+def test_rolling_window_always_lasts_24_real_hours(month, day):
+    now = datetime(2026, month, day, 1, tzinfo=HEL)
+    assert _real_elapsed(*resolve_window(now, None, None)) == timedelta(hours=24)
+
+
 def test_next_time_today_when_future():
     now = datetime(2026, 1, 15, 10, 0, tzinfo=EET)
     assert windows.next_time(now, time(23, 0)) == datetime(2026, 1, 15, 23, 0, tzinfo=EET)

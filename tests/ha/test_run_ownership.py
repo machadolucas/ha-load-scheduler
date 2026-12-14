@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import issue_registry as ir
@@ -104,6 +105,138 @@ async def _flush_and_reload(hass: HomeAssistant, entry: MockConfigEntry, freezer
     await _flush_store(hass, freezer)
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("coexist", [False, True])
+@pytest.mark.parametrize("scenario", ["late", "reconnect", "reload", "user"])
+async def test_cancel_before_on_ack(hass, freezer, coexist, scenario):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    entry = await _setup(hass, cheap=(10, 11), controlled_state="off", coexist=coexist)
+    sid = next(iter(entry.subentries))
+    await entry.runtime_data.async_boost(sid, 15)
+    await hass.async_block_till_done()
+    assert len(on) == 1
+    await entry.runtime_data.async_stop_boost(sid)
+    await hass.async_block_till_done()
+    if scenario == "reconnect":
+        hass.states.async_set(ENTITY, "unavailable")
+    if scenario == "reload":
+        await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(seconds=1))
+    context = Context(user_id="user") if scenario == "user" else None
+    hass.states.async_set(ENTITY, "on", context=context)
+    await hass.async_block_till_done()
+    if scenario == "user":
+        assert not off and not entry.runtime_data.runtime[sid].driven
+        return
+    assert len(off) == 1
+    hass.states.async_set(ENTITY, "off")
+    await hass.async_block_till_done()
+    assert not entry.runtime_data.runtime[sid].driven
+    assert entry.runtime_data.actuator.diagnostics(sid)["stop_requested"] is None
+
+
+async def test_reload_before_debounced_save_keeps_latest_runtime(hass, freezer):
+    async_mock_service(hass, "homeassistant", "turn_on")
+    async_mock_service(hass, "homeassistant", "turn_off")
+    entry = await _setup(hass, cheap=(10, 11), controlled_state="off")
+    sid = next(iter(entry.subentries))
+    await entry.runtime_data.async_set_target(sid, 90)
+    await entry.runtime_data.async_set_enabled(sid, False)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    rt = entry.runtime_data.runtime[sid]
+    assert (rt.target_minutes, rt.enabled) == (90, False)
+    await entry.runtime_data.async_set_target(sid, 120)
+    await _flush_and_reload(hass, entry, freezer)
+    assert entry.runtime_data.runtime[sid].target_minutes == 120
+
+
+@pytest.mark.parametrize("owned", [True, False])
+@pytest.mark.parametrize("remove_hub", [True, False])
+async def test_removal_only_stops_owned_relay(hass, owned, remove_hub):
+    async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    entry = await _setup(hass, cheap=(0, 1), controlled_state="off" if owned else "on")
+    hass.states.async_set(ENTITY, "on")
+    await hass.async_block_till_done()
+    if remove_hub:
+        await hass.config_entries.async_remove(entry.entry_id)
+    else:
+        hass.config_entries.async_remove_subentry(entry, next(iter(entry.subentries)))
+    await hass.async_block_till_done()
+    assert [c.data["entity_id"] for c in off] == ([ENTITY] if owned else [])
+
+
+async def test_owned_boost_survives_immediate_reload_and_old_save_deadline(hass, freezer):
+    async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    entry = await _setup(hass, cheap=(10, 11), controlled_state="off")
+    sid = next(iter(entry.subentries))
+    await entry.runtime_data.async_boost(sid, 30)
+    await hass.async_block_till_done()
+    hass.states.async_set(ENTITY, "on")
+    await hass.async_block_till_done()
+    end = entry.runtime_data.runtime[sid].boost_until
+    for _ in range(2):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        rt = entry.runtime_data.runtime[sid]
+        assert rt.boost_until == end and rt.driven and not off
+        await _flush_store(hass, freezer)
+
+
+async def test_manually_stopped_period_survives_reload(hass, freezer):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    entry = await _setup(hass, cheap=(0, 1), controlled_state="off", coexist=False)
+    sid = next(iter(entry.subentries))
+    for value in ("on", "off"):
+        hass.states.async_set(ENTITY, value)
+        await hass.async_block_till_done()
+    until = entry.runtime_data.actuator._override_until[sid]
+    on.clear()
+    await _flush_and_reload(hass, entry, freezer)
+    assert entry.runtime_data.actuator._override_until[sid] == until
+    assert not on
+
+
+@pytest.mark.parametrize("observer_first", [False, True])
+async def test_only_actuating_load_observes_manual_off(hass, observer_first):
+    async_mock_service(hass, "homeassistant", "turn_on")
+    hass.states.async_set("sensor.prices", "ok", _price_attributes((0, 1)))
+    hass.states.async_set(ENTITY, "off")
+    modes = ["non_sequential", "informational"]
+    if observer_first:
+        modes.reverse()
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"name": "Hub", "buy_price_entity": "sensor.prices"},
+        unique_id="sensor.prices",
+        subentries_data=[
+            ConfigSubentryData(
+                subentry_type=SUBENTRY_TYPE_LOAD,
+                title=mode,
+                unique_id=None,
+                data={
+                    "name": mode,
+                    "mode": mode,
+                    "target_minutes": 30,
+                    "controlled_entity": ENTITY,
+                },
+            )
+            for mode in modes
+        ],
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    for value in ("on", "off"):
+        hass.states.async_set(ENTITY, value)
+        await hass.async_block_till_done()
+    for sid, sub in entry.subentries.items():
+        assert entry.runtime_data.actuator._override_active(sid) == (sub.title == "non_sequential")
 
 
 async def test_our_coexist_run_is_still_ours_after_a_reload(hass: HomeAssistant, freezer) -> None:

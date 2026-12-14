@@ -14,7 +14,22 @@ wrong.
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
+
+
+def occurrences(day: date, at: time, tz: tzinfo) -> list[datetime]:
+    """Real local instants in UTC order. Skipped times advance to the first valid minute."""
+    wall = datetime.combine(day, at, tzinfo=None)
+    while True:
+        valid = []
+        for fold in (0, 1):
+            candidate = wall.replace(tzinfo=tz, fold=fold)
+            restored = candidate.astimezone(UTC).astimezone(tz)
+            if restored.replace(tzinfo=None) == wall and restored.fold == fold:
+                valid.append(restored)
+        if valid:
+            return valid
+        wall = wall.replace(second=0, microsecond=0) + timedelta(minutes=1)
 
 
 def resolve_window(
@@ -42,38 +57,35 @@ def resolve_window(
         raise ValueError("now must be timezone-aware")
     tz = now.tzinfo
 
-    def at(d, t: time) -> datetime:
-        return datetime.combine(d, t, tzinfo=tz)
-
-    # End of the window = the next future occurrence of `deadline`.
-    if deadline is None:
-        end = now + timedelta(days=1)
-    else:
-        end = at(now.date(), deadline)
-        if end <= now:
-            end = at(now.date() + timedelta(days=1), deadline)
-
-    # Start of the window.
+    now_utc = now.astimezone(UTC)
+    end = (
+        next_time(now, deadline)
+        if deadline is not None
+        else (now_utc + timedelta(hours=24)).astimezone(tz)
+    )
     if earliest is None:
         start = now
-    elif deadline is not None and deadline > earliest:
-        # Daytime window: earliest is on the deadline's own day.
-        start = at(end.date(), earliest)
     else:
-        # Overnight window (or no deadline): earliest is the evening before.
-        start = at(end.date() - timedelta(days=1), earliest)
+        day = end.date() if deadline else now.date()
+        if deadline is not None and deadline <= earliest:
+            day -= timedelta(days=1)
+        options = occurrences(day, earliest, tz)
+        # When both edges repeat, use the matching occurrence for this window.
+        start = options[-1] if end.fold and deadline is not None else options[0]
 
-    if clamp_to_now and start < now:
+    if clamp_to_now and start.astimezone(UTC) < now_utc:
         start = now
-
-    return (start, end)
+    return start, end
 
 
 def next_time(now: datetime, at: time) -> datetime:
-    """Next future occurrence of wall-clock ``at`` (today, else tomorrow)."""
+    """Next future occurrence, including the second fold of a repeated hour."""
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
-    candidate = datetime.combine(now.date(), at, tzinfo=now.tzinfo)
-    if candidate <= now:
-        candidate = datetime.combine(now.date() + timedelta(days=1), at, tzinfo=now.tzinfo)
-    return candidate
+    now_utc = now.astimezone(UTC)
+    day = now.date()
+    while True:
+        for instant in occurrences(day, at, now.tzinfo):
+            if instant.astimezone(UTC) > now_utc:
+                return instant
+        day += timedelta(days=1)
