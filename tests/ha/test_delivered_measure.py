@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
@@ -222,12 +223,16 @@ def test_power_history_outweighs_relay_even_before_feedback_restores():
     assert _measure_delivery(feedback[:2], relay, start, end, target) == (10, "feedback", True)
 
 
-async def test_restore_remeasures_once_and_ordinary_samples_do_not(hass, freezer):
+@pytest.mark.parametrize("cooldown", [False, True])
+async def test_restore_remeasures_once_and_ordinary_samples_do_not(hass, freezer, cooldown):
     from unittest.mock import patch
 
     from homeassistant.util import dt as dt_util
     from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
+    # Keep the regular five-minute tick out of this window. Exercise the
+    # coordinator's ten-second cooldown explicitly instead of depending on UTC.
+    freezer.move_to("2026-06-05 10:01:00+00:00")
     hass.states.async_set("sensor.prices", "ok", {"data_today": []})
     entry = _hub_entry(
         hass,
@@ -244,6 +249,8 @@ async def test_restore_remeasures_once_and_ordinary_samples_do_not(hass, freezer
     coord = entry.runtime_data
     sid = next(iter(entry.subentries))
     coord._delivered_at = dt_util.utcnow()
+    if cooldown:
+        await coord.async_request_refresh()
 
     async def remeasure():
         coord._delivered_today = {sid: 15}
@@ -251,12 +258,21 @@ async def test_restore_remeasures_once_and_ordinary_samples_do_not(hass, freezer
         coord._delivered_at = dt_util.utcnow()
 
     with patch.object(coord, "async_refresh_delivered", side_effect=remeasure) as measure:
-        for i in range(2):
-            hass.states.async_set("sensor.power", str(i))
-            await hass.async_block_till_done()
-            freezer.tick(timedelta(seconds=4))
+
+        async def advance(seconds):
+            freezer.tick(timedelta(seconds=seconds))
             async_fire_time_changed(hass, dt_util.utcnow())
             await hass.async_block_till_done()
+
+        hass.states.async_set("sensor.power", "0")
+        await hass.async_block_till_done()
+        await advance(4)  # availability batch completes after three seconds
+        assert measure.await_count == (0 if cooldown else 1)
+        await advance(7)  # an existing coordinator refresh can defer this until t+10
+        measure.assert_awaited_once()
+        hass.states.async_set("sensor.power", "200")
+        await hass.async_block_till_done()
+        await advance(15)  # past both timers, so a second query would have fired
         measure.assert_awaited_once()
         assert coord.data[sid].delivered_minutes == 15
         assert coord.data[sid].delivery_source == "feedback"
