@@ -369,6 +369,10 @@ class LoadActuator:
             # period and disown a run we started, for a flaky relay nobody
             # touched). Nothing is known until it reports again.
             if new is None or new.state not in _KNOWN:
+                # The relay may already have been ON at setup. Keep its
+                # last confirmed start for a refresh during the outage.
+                if old is not None and old.state == "on":
+                    self._on_since.setdefault(sid, old.last_changed)
                 return
             old_state = old.state if old is not None else None
             # Attribute-only change: the switch didn't move.
@@ -477,6 +481,9 @@ class LoadActuator:
         self._claim_pending(sid, is_on, now)
         if not is_on:
             self._coordinator.note_driven(sid, False)
+            plan = (self._coordinator.data or {}).get(sid)
+            if plan and plan.awaiting_relay:
+                self._coordinator._handle_source_change(None)
 
     # ── run ownership / duration facts ───────────────────────────────────────
 
@@ -888,6 +895,13 @@ class LoadActuator:
         if active := plan.active_period(now):
             if plan.boost_until and plan.boost_until > now:
                 return _Decision("boost", True, plan.boost_until)
+            if (
+                plan.awaiting_relay
+                and plan.quarter_end
+                and now < plan.quarter_end
+                and not self._controlled_is_on(cfg)
+            ):
+                return _Decision("refreshing", None)
             return _Decision("failsafe" if plan.failsafe else "schedule", True, active.end)
         if sid in self._diverted and enabled:
             return _Decision("divert", True)

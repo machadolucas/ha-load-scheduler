@@ -239,6 +239,56 @@ async def test_finish_only_the_quarter_already_selected(hass, freezer, delay_ms)
     assert len(off) == 1
 
 
+@pytest.mark.parametrize("recovered", ["on", "off"])
+@pytest.mark.parametrize("target", [0, 60])
+async def test_refresh_during_missing_relay_preserves_only_a_running_quarter(
+    hass, freezer, recovered, target
+):
+    freezer.move_to("2026-01-01 03:45:00")
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    entity = "input_boolean.heater"
+    entry = await _setup(
+        hass,
+        {
+            "name": "Floor",
+            "target_minutes": target,
+            "min_service_minutes": 15,
+            "controlled_entity": entity,
+        },
+        cheap=(0, 4, 5, 6, 7),
+        controlled_state="off",
+    )
+    coord = entry.runtime_data
+    sid = next(iter(entry.subentries))
+    hass.states.async_set(entity, "on")
+    await hass.async_block_till_done()
+    end = coord.data[sid].quarter_end
+    assert end is not None
+    on.clear()
+    freezer.move_to(end - timedelta(minutes=9))
+    for state in ("unavailable", "unknown"):
+        hass.states.async_set(entity, state)
+        await coord.async_refresh()
+        await hass.async_block_till_done()
+        assert coord.data[sid].active_period(dt_util.utcnow()).end == end
+        assert coord.actuator.decision_attributes(sid)["observed_state"] == "unknown"
+        assert not on and not off
+
+    hass.states.async_set(entity, recovered)
+    await hass.async_block_till_done()
+    assert not off and not on
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert bool(coord.data[sid].active_period(dt_util.utcnow())) == (recovered == "on")
+    assert not off and not on
+    freezer.move_to(end)
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert not coord.data[sid].active_period(end)
+    assert len(off) == (1 if recovered == "on" else 0)
+
+
 @pytest.mark.parametrize("event_first", [True, False])
 @pytest.mark.parametrize("continue_run", [True, False])
 async def test_live_event_racing_period_end(hass, freezer, monkeypatch, event_first, continue_run):

@@ -219,9 +219,11 @@ def build_load_params(
         min_run_minutes=cfg.min_run_minutes,
         min_off_minutes=cfg.min_off_minutes,
         min_service_by=_min_service_by(cfg, now, window, delivered_minutes),
-        # Only a load with a runtime target of its own: one that runs on divert
-        # or a keep-on price alone must stay free to stop mid-quarter.
-        finish_quarter_until=finish_quarter_until if total > 0 else None,
+        # A minimum alone also buys quarters. Divert and keep-on alone
+        # must stay free to stop mid-quarter.
+        finish_quarter_until=(
+            finish_quarter_until if total > 0 or cfg.min_service_minutes > 0 else None
+        ),
     )
 
 

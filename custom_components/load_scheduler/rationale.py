@@ -16,7 +16,7 @@ by the coordinator via :func:`state_only` / the ``boost`` flag.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, time, timedelta
 
 from .engine import (
     LoadParams,
@@ -40,6 +40,49 @@ SKIP_DISABLED = "disabled"  # the enable switch is off
 SKIP_NO_PRICE_DATA = "no_price_data"  # no usable price forecast
 
 _EPS = 1e-6
+
+
+def daily_progress(
+    periods: list[Period],
+    now: datetime,
+    measured_at: datetime | None,
+    remaining: float,
+    minimum: float,
+) -> dict[str, float | None]:
+    """Split the merged plan at local midnights and bound today's delivery.
+
+    A cheaper plan tomorrow is not evidence that today's goal is impossible.
+    Even with continuous heating, only time since the last delivery measurement
+    can still count. Allow that entire interval, including recorder lag.
+    """
+    start = now.astimezone(UTC)
+    midnight, following = (
+        datetime.combine(now.date() + timedelta(days=n), time.min, tzinfo=now.tzinfo).astimezone(
+            UTC
+        )
+        for n in (1, 2)
+    )
+
+    def minutes(left: datetime, right: datetime | None = None) -> float:
+        seconds = 0.0
+        for period in periods:
+            end = min(right, period.end) if right else period.end
+            seconds += max(0.0, (end - max(left, period.start)).total_seconds())
+        return round(seconds / 60, 1)
+
+    def shortfall(needed: float) -> float | None:
+        if measured_at is None:
+            return None
+        available = (midnight - min(start, measured_at)).total_seconds() / 60
+        return round(max(0.0, needed - available), 1)
+
+    return {
+        "today_minutes": minutes(start, midnight),
+        "tomorrow_minutes": minutes(midnight, following),
+        "later_minutes": minutes(following),
+        "target_shortfall": shortfall(remaining),
+        "minimum_shortfall": shortfall(minimum),
+    }
 
 
 @dataclass

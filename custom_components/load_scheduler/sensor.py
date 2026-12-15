@@ -79,7 +79,14 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
     # state (next-run timestamp) keeps its history, but the upcoming-periods
     # list and the static config summary would bloat every recorded row.
     _unrecorded_attributes = frozenset(
-        {"periods", "config", "rationale", "current_buy_price", "current_effective_price"}
+        {
+            "periods",
+            "config",
+            "rationale",
+            "daily_progress",
+            "current_buy_price",
+            "current_effective_price",
+        }
     )
 
     def __init__(self, coordinator, subentry_id, subentry) -> None:
@@ -150,6 +157,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
             "remaining_minutes": round(plan.remaining_minutes, 1),
             "min_service_remaining": round(plan.min_service_remaining, 1),
             "scheduled_minutes": round(plan.scheduled_minutes, 1),
+            "daily_progress": plan.daily_progress,
             "est_cost": round(plan.est_cost, 4) if plan.est_cost is not None else None,
             "solar_enabled": plan.solar_enabled,
             "boost_until": (

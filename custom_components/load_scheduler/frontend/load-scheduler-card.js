@@ -644,6 +644,30 @@ function relayWarning(a) {
   return relay === "unknown" || mismatch || !!a.pending_command || a.decision_rule === "relay_conflict";
 }
 
+// The server splits runs at home-local midnight, even for viewers abroad.
+// Only elapsed time can make the daily goal impossible. A cheaper plan
+// tomorrow is still free to move back into today on the next refresh.
+function dayWarning(a) {
+  const d = a.daily_progress;
+  if (!d || a.config?.mode === "informational" || !a.config?.controlled_entity ||
+      a.enabled === false || ["unavailable", "last_known", "none"].includes(a.delivery_source)) return "";
+  const minimum = d.minimum_shortfall >= 0.5;
+  const missing = minimum ? d.minimum_shortfall : d.target_shortfall;
+  if (!Number.isFinite(missing) || missing < 0.5) return "";
+  const goal = minimum ? "Daily minimum" : "Target";
+  const estimate = a.delivery_provisional ? " (estimated)" : "";
+  return `${goal} out of reach today · at least ${fmtDuration(missing)} short${estimate}`;
+}
+
+function dayTotals(a) {
+  const d = a.daily_progress;
+  if (!d || ![d.today_minutes, d.tomorrow_minutes, d.later_minutes].every(Number.isFinite)) return [];
+  const parts = [`Today ${fmtDuration(d.today_minutes)}`];
+  if (d.tomorrow_minutes >= 0.5) parts.push(`Tomorrow ${fmtDuration(d.tomorrow_minutes)}`);
+  if (d.later_minutes >= 0.5) parts.push(`Later ${fmtDuration(d.later_minutes)}`);
+  return parts;
+}
+
 function tileStatus(a) {
   const relay = observedRelay(a);
   const rule = a.decision_rule;
@@ -826,6 +850,7 @@ const CARD_CSS = `
   .reason { margin:5px 0 7px; }
   .reason strong, .breakdown strong { color:var(--primary-text-color); font-weight:500; }
   .reason div + div { margin-top:3px; }
+  .shortfall { margin-top:5px; font-size:max(12px,.85em); line-height:1.35; }
   .plan { border-top:1px solid var(--divider-color,#8884); margin-top:6px; padding-top:6px; }
   .plan-head { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap;
     gap:0 6px; line-height:1.5; margin-bottom:3px; }
@@ -1033,7 +1058,9 @@ class LoadSchedulerCard extends HTMLElement {
       toggle = this._power(c.controlled_entity, dotClass(a));
       const today = a.delivery_source === "unavailable" || !Number.isFinite(a.delivered_minutes)
         ? "—" : fmtDuration(a.delivered_minutes);
-      body = metric("Target", this._targetText(id, a)) + metric("Today", today);
+      const warning = dayWarning(a);
+      const mark = warning ? `<span class="warning" role="img" aria-label="${esc(warning)}" title="${esc(warning)}"> !</span>` : "";
+      body = metric("Target", this._targetText(id, a) + mark) + metric("Today", today);
       flag = tileStatus(a);
     }
     return `<ha-card class="tile${scheduled ? "" : " basic"}${selected ? " selected" : ""}" data-tile="${esc(id)}">
@@ -1057,11 +1084,11 @@ class LoadSchedulerCard extends HTMLElement {
       const rollover = differentDay ? ` <span class="end-day">${cardFormat(this._hass, end, "day")}</span>` : "";
       const key = `${start}/${end}`;
       const expanded = key === this._periodOpen;
-      const tag = index === 0 ? (start <= now ? "Now" : "Next") : "";
+      const tag = index === 0 && start > now ? "Next" : "";
       return `<button type="button" class="run${tag ? " nearest" : ""}" data-action="period"
         data-period="${key}" aria-expanded="${expanded}">
         <span class="day">${cardFormat(this._hass, start, "day")}</span>
-        <span>${cardClock(this._hass, start)}</span><span class="arrow">→</span>
+        <span>${start <= now ? "Now" : cardClock(this._hass, start)}</span><span class="arrow">→</span>
         <span>${cardClock(this._hass, end)}${rollover}</span><span class="tag">${tag}</span>
         <span class="duration">${fmtDuration((end - start) / 60000)}</span>
       </button>${expanded ? periodDetails(p, a.config, sym) : ""}`;
@@ -1071,13 +1098,17 @@ class LoadSchedulerCard extends HTMLElement {
       // If the card outlives a plan refresh, never include elapsed rows in the displayed total.
       const all = periods.length === a.periods.length;
       const minutes = periods.reduce((n,p) => n + (Date.parse(p.end) - Date.parse(p.start)) / 60000, 0);
-      totals.push(`${fmtDuration(minutes)} total`);
+      const days = all ? dayTotals(a) : [];
+      totals.push(...days);
+      if (days.length !== 1) totals.push(`${fmtDuration(minutes)} total`);
       const cost = all ? a.est_cost : periods.every(p => Number.isFinite(p.est_cost))
         ? periods.reduce((n,p) => n + p.est_cost, 0) : null;
       if (Number.isFinite(cost)) totals.push(`Est. ${sym}${cost.toFixed(2)}`);
     }
+    const warning = dayWarning(a);
     return `<div class="plan"><div class="plan-head"><strong>${advisory ? "Suggested runs" : "Planned runs"}</strong>
       <span class="total">${totals.join(" · ")}</span></div>
+      ${warning ? `<div class="shortfall warning">${esc(warning)}</div>` : ""}
       ${rows || '<div class="empty">No runs scheduled.</div>'}</div>`;
   }
 
@@ -1540,6 +1571,7 @@ class LoadSchedulerCard extends HTMLElement {
           a.delivery_source,
           a.delivery_provisional,
           a.remaining_minutes,
+          JSON.stringify(a.daily_progress),
           a.min_service_remaining,
           a.current_buy_price,
           a.current_effective_price,
@@ -1695,7 +1727,10 @@ function targetsHtml(a, sym) {
   }
   if (c.cap != null) pairs.push(["Price cap", `${sym}${esc(c.cap)}/kWh`]);
   if (c.keep_on_price != null) pairs.push(["Keep on at buy price", `≤ ${sym}${esc(c.keep_on_price)}/kWh`]);
-  pairs.push(["Scheduled", fmtDuration(a.scheduled_minutes)]);
+  const days = dayTotals(a);
+  pairs.push(["Scheduled", days.length ? days.join(" · ") : fmtDuration(a.scheduled_minutes)]);
+  const warning = dayWarning(a);
+  if (warning) pairs.push(["By midnight", warning]);
   return kvGrid(pairs);
 }
 
@@ -1842,13 +1877,13 @@ function scheduledSentence(r, a, c, sym) {
   const target = (a.target_minutes || 0) * (c.mode === "sequential" ? c.runs_per_day || 1 : 1);
   const done = a.delivered_minutes || 0;
   if (target > 0) {
-    let s = `Needs ${fmtDuration(target)} today`;
+    let s = `Runtime target ${fmtDuration(target)}`;
     if (done > 0 && a.delivery_source !== "unavailable") {
       s += `. Already ran ${fmtDuration(done)}, with ${fmtDuration(a.remaining_minutes || 0)} left`;
     }
     parts.push(s + ".");
   } else if (c.min_service_minutes) {
-    parts.push(`The plan includes its ${fmtDuration(c.min_service_minutes)} daily minimum.`);
+    parts.push(`Daily minimum ${fmtDuration(c.min_service_minutes)}.`);
   }
 
   let s =

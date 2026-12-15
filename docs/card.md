@@ -29,11 +29,20 @@ more-info dialog, or the percentage or gauge for the tank sensor.
   solar allocation. It also shows any optional price cap, daily minimum still
   needed and temperature protection. An active protection rule or relay
   mismatch remains visible with this section closed.
-- **Planned runs** highlights the current or next period. An end day appears
-  when a run crosses midnight. Tap a period for its grid, solar or mixed
+- **Planned runs** labels an active start **Now** and separates scheduled
+  time into **Today**, **Tomorrow** and **Later**. Each day starts at
+  midnight in Home Assistant's time zone. A run crossing midnight appears
+  once, with its minutes divided between the days. Tap it for its grid, solar or mixed
   source, average effective price and estimated cost at the configured draw.
   An unknown rate or draw leaves the corresponding estimate unavailable.
   A genuine zero or negative price is shown as such.
+- **!** beside the target means there is too little time left before
+  midnight even with continuous heating. The detail panel shows the
+  shortfall, prioritizing the daily minimum. Mixed measurements give an
+  estimate. Missing or stale runtime suppresses the warning. Cheaper
+  bookings tomorrow alone never trigger it. For a daily runtime goal,
+  set the load's deadline to **00:00**. With no deadline the default
+  window rolls forward 24 hours, while the daily count resets at midnight.
 - **Last 24h** summarizes recorder activity. Open the log for timestamps
   down to seconds. A marker flags an observed relay-off interval of at most
   60 seconds between two powered intervals. Thermostat cycling and missing

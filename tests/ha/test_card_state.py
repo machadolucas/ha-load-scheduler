@@ -207,6 +207,8 @@ async def test_schedule_sensor_rationale_attributes(hass: HomeAssistant) -> None
     # Whole quarters; the first is already a few seconds under way (the fixture
     # slots start at "now"), and only its remainder is still to come.
     assert 58 < attrs["scheduled_minutes"] <= 60
+    days = attrs["daily_progress"]
+    assert abs(days["today_minutes"] + days["tomorrow_minutes"] - attrs["scheduled_minutes"]) < 0.2
     assert attrs["est_cost"] is None  # no draw_kw configured
     assert attrs["periods"][0]["avg_cost"] == 0.1
     assert attrs["periods"][0]["est_cost"] is None
@@ -292,4 +294,9 @@ def test_schedule_sensor_excludes_bulky_attrs_from_recorder() -> None:
     """The big, slow-changing attributes stay out of the recorder."""
     from custom_components.load_scheduler.sensor import LoadScheduleSensor
 
-    assert {"periods", "config", "rationale"} <= LoadScheduleSensor._unrecorded_attributes
+    assert {
+        "periods",
+        "config",
+        "rationale",
+        "daily_progress",
+    } <= LoadScheduleSensor._unrecorded_attributes

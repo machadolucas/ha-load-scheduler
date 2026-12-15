@@ -207,6 +207,10 @@ class LoadPlan:
     # Only the current scheduled quarter can be finished on a later refresh.
     # This never survives a reload or comes from an override or failsafe.
     quarter_end: datetime | None = None
+    # Retained from the last confirmed ON during a telemetry gap. Only
+    # continue it if the relay comes back ON, never start it on that basis.
+    awaiting_relay: bool = False
+    daily_progress: dict[str, float | None] = field(default_factory=dict)
 
     def active_period(self, when: datetime) -> Period | None:
         """The period containing ``when`` (UTC), if any."""
@@ -1294,6 +1298,8 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 # plug would otherwise pin their display block to "now".
                 # And how long ago it last stopped, so the stateless replan keeps
                 # min_off / min_separation from that stop.
+                previous = (self.data or {}).get(subentry_id)
+                finish_until = previous.quarter_end if previous else None
                 on_since = off_since = None
                 if cfg.controlled_entity and not cfg.is_informational:
                     st = self.hass.states.get(cfg.controlled_entity)
@@ -1302,13 +1308,21 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                         on_since = run_on_since(subentry_id, cfg.controlled_entity)
                     elif st is not None and st.state == "on":
                         on_since = st.last_changed
+                    if (
+                        finish_until
+                        and now_utc < finish_until
+                        and (st is None or st.state not in ("on", "off"))
+                    ):
+                        # A feedback outage can trigger a refresh seconds before
+                        # the relay reconnects. Keep just the purchased quarter.
+                        on_since = getattr(self.actuator, "_on_since", {}).get(subentry_id)
+                        plan.awaiting_relay = on_since is not None
                     # Only a stop the actuator actually *observed* counts: HA
                     # re-stamps `last_changed` on restart, so a load that had been
                     # off for hours would look freshly stopped and its first run
                     # would be held back by min_off/separation for no reason.
                     if st is not None and st.state == "off" and self.actuator is not None:
                         off_since = getattr(self.actuator, "_off_since", {}).get(subentry_id)
-                previous = (self.data or {}).get(subentry_id)
                 params = build_load_params(
                     cfg,
                     now,
@@ -1316,7 +1330,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     delivered_minutes=delivered,
                     solar_enabled=solar,
                     draw_kw=cfg.draw_kw,
-                    finish_quarter_until=previous.quarter_end if previous else None,
+                    finish_quarter_until=finish_until,
                     running_minutes=(
                         max(0.0, (now_utc - on_since).total_seconds() / 60.0) if on_since else 0.0
                     ),
@@ -1350,7 +1364,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     periods = engine.compute_plan(slots, params)
                 if (
                     cfg.mode is engine.ScheduleMode.NON_SEQUENTIAL
-                    and rt.target_minutes > 0
+                    and (rt.target_minutes > 0 or cfg.min_service_minutes > 0)
                     and not cfg.min_run_minutes
                     and not cfg.min_off_minutes
                 ):
@@ -1389,6 +1403,16 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 if periods:
                     self._consume_excess(residual, periods, cfg.draw_kw)
             plan.periods = periods
+            measured_at = None
+            if (
+                rt.enabled
+                and not cfg.is_informational
+                and source not in ("unavailable", "last_known", "none")
+            ):
+                measured_at = now_utc if cfg.delivered_entity else self._delivered_at
+            plan.daily_progress = rationale.daily_progress(
+                periods, now, measured_at, plan.remaining_minutes, plan.min_service_remaining
+            )
             plan.scheduled_minutes = sum(p.minutes for p in periods)
             total = 0.0
             for period in periods:

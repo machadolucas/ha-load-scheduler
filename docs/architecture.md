@@ -66,9 +66,12 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   is measured to the second, and exact-minute trimming left runs of seconds and
   sub-minute holes the relay clicked through (2026-11-17). The quarter in
   progress counts as a whole quarter; a stopped load starts in it only while
-  ≥ 10 min of it remain. When demand drops below the dead-band, a running
-  load with a target may finish only the quarter previously selected and
-  active. The coordinator records its end before merging boosts. Even a
+  ≥ 10 min of it remain. A running load reserves its previously selected
+  quarter before the planner ranks the rest, including when demand drops
+  below the dead-band. The coordinator records that end before merging
+  boosts. A telemetry gap can retain a confirmed run up to that boundary.
+  The actuator waits for the relay to report again. An off report requires
+  a fresh plan before restarting from that reservation. Even a
   millisecond after that end, a relay reporting on cannot claim another
   quarter. Contiguous (sequential, `min_run`) runs keep exact minutes.
 - **A brief price dropout is ridden out.** The coordinator keeps the last good
@@ -229,6 +232,11 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   `scheduled_minutes`, `est_cost`); `sensor.<load>_schedule` surfaces these plus a
   flat static `config` summary for the diagnostic card. The bulky `periods` and
   `config` attributes are excluded from the recorder (`_unrecorded_attributes`).
+- **Daily progress** — `daily_progress` splits merged periods at the next
+  two local midnights. Subtracting timestamps in UTC accounts for short and
+  long days. The target and minimum shortfalls are lower bounds based on
+  continuous operation since the last measurement. An unknown bound is
+  null. A deadline of `00:00` restricts the price plan to the current day.
 - **Multi-day horizon** — a load with `horizon_hours` searches `now → now+N h`,
   **intersected** with its `earliest`/`deadline` window when either is set, so the
   engine can defer an expensive day to a cheaper next one without escaping the

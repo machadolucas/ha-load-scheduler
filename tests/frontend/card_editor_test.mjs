@@ -930,6 +930,20 @@ console.log("compact schedule layout and interaction");
     check(html().includes("Requested off") && html().includes("31 c/kWh") && html().includes("24 c/kWh") &&
       html().includes("22 c/kWh") && html().includes("Above cap now") && html().includes("25m left"),
       "Why separates current buy, solar-adjusted effective price, cap and remaining minimum");
+    const daily = {today_minutes:60,tomorrow_minutes:45,later_minutes:15,target_shortfall:0,minimum_shortfall:0};
+    apply({daily_progress:daily});
+    check(html().includes("Today 1h · Tomorrow 45m · Later 15m · 2h total") &&
+      !html().includes("out of reach"), "deferred minutes alone do not imply an unreachable goal");
+    apply({delivery_provisional:true,daily_progress:{...daily,target_shortfall:36}});
+    check(html().includes("Target out of reach today · at least 36m short (estimated)") &&
+      html().includes('role="img" aria-label="Target out of reach'), "estimate visible in details and accessible on tile");
+    apply({daily_progress:{...daily,target_shortfall:36,minimum_shortfall:6}});
+    check(html().includes("Daily minimum out of reach today"), "the daily minimum takes warning precedence");
+    apply({delivery_source:"unavailable",daily_progress:{...daily,target_shortfall:36}});
+    check(!html().includes("out of reach"), "no delivery means no claim about reachability");
+    apply({periods:[{...period,start:"2026-04-05T11:55:00Z"}]});
+    check(html().includes(">Now</span>") && !html().includes("11:55"), "ongoing plan uses Now for its moving start");
+    apply({});
     const key = Date.parse(period.start)+"/"+Date.parse(period.end);
     action("period",{period:key});
     check(html().includes("Grid + solar") && html().includes("Average 0 c/kWh · Est. €0.00"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import _pure_imports  # noqa: F401 -- registers the isolated pure-module namespace
 
@@ -38,6 +39,33 @@ def params(slots, **kw):
     )
     base.update(kw)
     return LoadParams(**base)
+
+
+def test_daily_progress_splits_merged_runs_at_real_local_midnights():
+    zone = ZoneInfo("Europe/Helsinki")
+    for month, day, hours in [(3, 28, 23), (10, 24, 25)]:
+        now = datetime(2026, month, day, 23, 45, tzinfo=zone)
+        start = now.astimezone(UTC)
+        period = engine.Period(start - timedelta(minutes=5), start + timedelta(hours=hours + 1))
+        facts = rat.daily_progress([period], now, start, 75, 30)
+        assert facts == {
+            "today_minutes": 15,
+            "tomorrow_minutes": hours * 60,
+            "later_minutes": 45,
+            "target_shortfall": 60,
+            "minimum_shortfall": 15,
+        }
+
+
+def test_daily_warning_distinguishes_deferral_from_impossible_delivery():
+    now = NOW + timedelta(hours=23)
+    tomorrow = NOW + timedelta(days=1)
+    periods = [engine.Period(tomorrow, tomorrow + timedelta(hours=2))]
+    facts = rat.daily_progress(periods, now, now - timedelta(minutes=2), 61, 30)
+    assert facts["today_minutes"] == facts["target_shortfall"] == 0
+    assert facts["tomorrow_minutes"] == 120
+    assert rat.daily_progress([], now, None, 120, 90)["minimum_shortfall"] is None
+    assert rat.daily_progress([], now, None, 120, 90)["target_shortfall"] is None
 
 
 def test_scheduled_non_sequential_reports_price_facts():

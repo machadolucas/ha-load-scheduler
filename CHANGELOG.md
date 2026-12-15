@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.23.0 — 2026-12-15
+
+- Running loads finish the selected 15-minute interval when a routine
+  recalculation finds cheaper slots. This includes loads with only a daily
+  minimum. Manual stops and temperature protection retain priority.
+- A brief relay outage preserves the current interval. Recovery with the
+  relay off triggers a fresh plan before starting it again.
+- The cards distinguish today's planned runtime from tomorrow's and later
+  days. A warning shows when even continuous operation cannot reach the
+  target or daily minimum before local midnight.
+
 ## 0.20.3 — 2026-12-14
 
 - Prevented a brief heating pulse while a multi-sensor temperature average

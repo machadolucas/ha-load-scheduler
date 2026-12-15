@@ -398,9 +398,10 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         picks.append(_Pick(start=start, end=end, cost=cost, source=source))
         acc += QUANTUM_MINUTES if start == w_start else (end - start).total_seconds() / 60.0
 
-    # A late timer clips even a brand-new quarter by a few milliseconds.
-    # Only finish the specific quarter bought before delivery caught up.
-    if finishing and target < TAIL_DEADBAND_MINUTES - _EPS:
+    # Reserve the running quarter before ranking the rest. Delivery can
+    # reduce the number of quarters needed and otherwise displace this
+    # one even minutes after starting it. Never inherit the next quarter.
+    if finishing:
         for i, (_cost, start, end, _source) in enumerate(pool):
             if start == w_start and end == params.finish_quarter_until:
                 take(i)

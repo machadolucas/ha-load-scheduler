@@ -217,6 +217,34 @@ def test_satisfied_run_does_not_roll_forward_after_late_wakeups(cap):
             assert engine.compute_plan(slots, params) == []
 
 
+@pytest.mark.parametrize("minimum", [0, 31.4])
+def test_replan_finishes_the_selected_quarter_when_the_cheapest_set_shrinks(minimum):
+    start = datetime(2026, 1, 1, 14, 30, tzinfo=UTC)
+    slots = make_slots(start, [0.15, 0.19, 0.13, 0.12])
+    params = LoadParams(
+        ScheduleMode.NON_SEQUENTIAL,
+        31.4,
+        full_window(slots),
+        min_service_minutes=minimum,
+        cap=0.14 if minimum else None,
+    )
+    plan = engine.compute_plan(slots, params)
+    now = start + timedelta(minutes=2.8)
+    params.finish_quarter_until = engine.active_quarter_end(slots, plan, now)
+    assert params.finish_quarter_until == slots[0].end
+    params.window = (now, slots[-1].end)
+    params.running_minutes = 2.8
+    params.target_minutes = 28.8
+    params.min_service_minutes = max(0, minimum - 2.6)
+    # Both later quarters now cost less. A fresh start can wait, but a
+    # scheduled run that already started must keep its original boundary.
+    plan = engine.compute_plan(slots, params)
+    assert (plan[0].start, plan[0].end) == (now, slots[0].end)
+    assert all(p.start != slots[1].start for p in plan)
+    params.running_minutes = 0
+    assert engine.compute_plan(slots, params)[0].start == slots[2].start
+
+
 def test_finish_does_not_inherit_the_end_of_a_merged_hour():
     start = datetime(2026, 1, 1, 0, 7, tzinfo=UTC)
     slots = make_slots(start, [0.1], slot_minutes=60)

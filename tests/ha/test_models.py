@@ -90,6 +90,16 @@ def test_build_load_params_resolves_window_and_uses_runtime_target():
     assert start < end
 
 
+def test_midnight_deadline_resets_to_the_next_local_day():
+    cfg = LoadConfig.from_subentry({"name": "Floor", "deadline": "00:00:00"})
+    zone = ZoneInfo("Europe/Helsinki")
+    midnight = datetime(2026, 3, 29, tzinfo=zone)
+    before = build_load_params(cfg, midnight - timedelta(minutes=10), target_minutes=120)
+    assert before.window[1] == midnight.astimezone(UTC)
+    after = build_load_params(cfg, midnight, target_minutes=120)
+    assert after.window[1] - after.window[0] == timedelta(hours=23)
+
+
 def test_build_load_params_subtracts_delivered():
     cfg = LoadConfig.from_subentry({"name": "X", "min_service_minutes": 60})
     now = datetime(2026, 1, 15, 20, 0, tzinfo=UTC)
