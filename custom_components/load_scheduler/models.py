@@ -98,6 +98,7 @@ class LoadConfig:
     reserve_entity: str | None = None
     reserve_active: bool = False
     policy: Policy = Policy()
+    split_cost: float = 0.0
 
     @classmethod
     def from_subentry(cls, data: Mapping) -> LoadConfig:
@@ -107,6 +108,7 @@ class LoadConfig:
             name=data[CONF_NAME],
             reserve_entity=data.get(CONF_RESERVE_ENTITY),
             policy=Policy.from_config(data),
+            split_cost=float(data.get("split_cost", 0)),
             reserve_active=data.get(CONF_RESERVE_ACTIVE) is True,
             mode=ScheduleMode(data.get(CONF_MODE, MODE_NON_SEQUENTIAL)),
             target_minutes=float(data.get(CONF_TARGET_MINUTES, DEFAULT_TARGET_MINUTES)),
@@ -221,6 +223,7 @@ def build_load_params(
         window=window,
         min_service_minutes=max(0.0, cfg.min_service_minutes - delivered_minutes),
         cap=cfg.cap,
+        split_cost=cfg.split_cost,
         draw_kw=draw_kw,
         solar_enabled=solar_enabled,
         runs_per_day=cfg.runs_per_day,

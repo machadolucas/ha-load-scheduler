@@ -269,3 +269,20 @@ thermostat confirmation and only a real observation resets anchor age.
 At the horizon, remaining useful heat is valued at the lower quartile of
 forecast prices, discounted by 25% above the buffer. This avoids treating
 future heat as worthless when the forecast ends.
+
+## Grouping scattered quarters
+
+For loads with a positive switching cost and known draw, the ordinary
+minimum and discretionary passes determine a feasible quarter budget.
+The search prefers whole quarters over a clipped tail in the same tariff
+category. A dynamic program in the executor then minimizes energy cost
+plus start penalties for that budget. At each step the state is the
+selected count and whether the previous quarter ran. Gaps break runs.
+The first quarter has its usual whole credit and a selected running
+quarter stays pinned. Remaining partial slots keep their allocation.
+At midnight the search checks how much service the first pass protected.
+If the price cap needed an exception on either side, the search preserves
+the count on each side and the affordable slots in the exception group.
+This permits trading expensive quarters without extending the exemption.
+The resulting periods carry only effective electricity prices. Real-time
+temperature, boost, solar diversion and manual ownership rules are unchanged.

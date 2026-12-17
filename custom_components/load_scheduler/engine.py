@@ -163,6 +163,8 @@ class LoadParams:
     # The coordinator can subdivide tariff slots for valuation. Such cuts are
     # not start boundaries unless mid-slot starts are enabled.
     allowed_starts: frozenset[datetime] | None = None
+    # Planning preference in euros per start, excluded from billed energy.
+    split_cost: float = 0.0
 
 
 def effective_cost(slot: Slot, draw_kw: float | None, solar_enabled: bool) -> float:
@@ -378,10 +380,27 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         )
         for s in candidates
     ]
-    # Cheapest first; ties broken by start time for determinism.
-    pool.sort(key=lambda c: (c[0], c[1]))
+    # Cheapest first, with start time breaking ties for determinism.
+    group = (
+        params.split_cost > 0
+        and params.draw_kw is not None
+        and math.isfinite(params.draw_kw)
+        and params.draw_kw > 0
+    )
+    # A clipped tail at the far end of a rolling window would otherwise
+    # add a separate tiny run on top of the required whole quarters.
+    if group:
+        pool.sort(
+            key=lambda c: (
+                params.cap is not None and c[0] > params.cap,
+                c[1] != w_start and (c[2] - c[1]).total_seconds() / 60 < QUANTUM_MINUTES - _EPS,
+                c[0],
+                c[1],
+            )
+        )
+    else:
+        pool.sort(key=lambda c: (c[0], c[1]))
 
-    picks: list[_Pick] = []
     taken: set[int] = set()
     acc = 0.0
 
@@ -393,9 +412,8 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         the minutes left bought one more quarter for the few minutes short.
         """
         nonlocal acc
-        cost, start, end, source = pool[i]
+        _, start, end, _ = pool[i]
         taken.add(i)
-        picks.append(_Pick(start=start, end=end, cost=cost, source=source))
         acc += QUANTUM_MINUTES if start == w_start else (end - start).total_seconds() / 60.0
 
     # Reserve the running quarter before ranking the rest. Delivery can
@@ -431,6 +449,7 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
                 continue
             take(i)
 
+    protected = taken.copy() if group else set()
     # Pass 2: discretionary minutes, subject to the cap.
     for i, (cost, _start, _end, _source) in enumerate(pool):
         if target - acc <= _EPS:
@@ -439,7 +458,95 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
             continue
         take(i)
 
-    return _merge(picks)
+    if group:
+        taken = _group_quarters(pool, taken, protected, params)
+    return _merge(
+        [
+            _Pick(start, end, cost, source)
+            for i, (cost, start, end, source) in enumerate(pool)
+            if i in taken
+        ]
+    )
+
+
+def _group_quarters(
+    pool: list[tuple[float, datetime, datetime, RunSource]],
+    taken: set[int],
+    protected: set[int],
+    params: LoadParams,
+) -> set[int]:
+    """Minimize energy plus starts for the existing quarter budget.
+
+    The two price passes determine how many quarters are actually affordable
+    and the service owed by midnight. Only exchange equivalent quarters.
+    The start gets its usual whole credit. Keep short tails and any
+    running commitment exactly as selected.
+    """
+    deadline = params.min_service_by
+    ordered = sorted(range(len(pool)), key=lambda i: pool[i][1])
+    before = {i for i in ordered if deadline is not None and pool[i][2] <= deadline}
+    minimum = len(protected & before)
+    total = len(taken)
+    if not total or total == len(pool):
+        return taken
+
+    def over(i: int) -> bool:
+        return params.cap is not None and pool[i][0] > params.cap
+
+    # If the floor needed an exception on a side of midnight, the price
+    # pass exhausted all affordable slots there. Retain them and that side's
+    # exact count. Only the unavoidable expensive quarters can trade places.
+    exceptions = {i in before for i in taken if over(i)}
+    exact_before = len(taken & before) if exceptions else None
+    # (count, on) -> (euros, starts, negative bit mask). Ties prefer fewer
+    # starts, then earlier quarters. A gap in coverage always breaks a run.
+    paths = {(0, params.running_minutes > _EPS): (0.0, 0, 0)}
+    previous = params.window[0].astimezone(UTC)
+    for position, i in enumerate(ordered):
+        cost, start, end, _ = pool[i]
+        minutes = (end - start).total_seconds() / 60
+        # Outside an exception group, above-cap quarters are forbidden.
+        # Inside one, affordable quarters are fixed and above-cap ones flexible.
+        exception_group = (i in before) in exceptions
+        fixed = (
+            (start != params.window[0] and abs(minutes - QUANTUM_MINUTES) > _EPS)
+            or (
+                params.running_minutes > _EPS
+                and start == params.window[0]
+                and end == params.finish_quarter_until
+            )
+            or over(i) != exception_group
+        )
+        # Match the first quarter's scheduling credit to avoid selecting
+        # it just because a refresh arrived a few seconds after the boundary.
+        credited = QUANTUM_MINUTES if start == params.window[0] else minutes
+        energy_cost = cost * params.draw_kw * credited / 60
+        adjacent = start == previous
+        bit = 1 << (len(pool) - position - 1)
+        next_paths = {}
+        for (count, on), score in paths.items():
+            if position == len(before) and (
+                count < minimum or (exact_before is not None and count != exact_before)
+            ):
+                continue
+            if (not fixed or i not in taken) and count + len(pool) - position - 1 >= total:
+                key = (count, False)
+                if key not in next_paths or score < next_paths[key]:
+                    next_paths[key] = score
+            if count < total and (not fixed or i in taken):
+                begin = not (on and adjacent)
+                value = (
+                    round(score[0] + energy_cost + (params.split_cost if begin else 0), 10),
+                    score[1] + begin,
+                    score[2] - bit,
+                )
+                key = (count + 1, True)
+                if key not in next_paths or value < next_paths[key]:
+                    next_paths[key] = value
+        paths = next_paths
+        previous = end
+    mask = -min(paths.values())[2]
+    return {i for pos, i in enumerate(ordered) if mask & (1 << (len(pool) - pos - 1))}
 
 
 def active_quarter_end(slots: list[Slot], periods: list[Period], now: datetime) -> datetime | None:

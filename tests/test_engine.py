@@ -1451,3 +1451,126 @@ def test_replay_non_sequential_never_makes_a_run_shorter_than_a_quarter():
 # window resolver anchors to local wall-clock. The engine therefore only ever
 # does DST-free arithmetic. See test_price_source.py (UTC normalisation across a
 # transition) and test_windows.py (wall-clock anchoring / real elapsed).
+
+
+@pytest.mark.parametrize(
+    ("cost", "draw", "runs"), [(0, 1, 2), (0.005, 1, 2), (0.05, 1, 1), (0.05, 4, 2)]
+)
+def test_switching_cost_is_per_start_and_excluded_from_energy_bill(cost, draw, runs):
+    slots = make_slots(datetime(2026, 1, 1, tzinfo=UTC), [0.1, 0.18, 0.1])
+    params = LoadParams(
+        ScheduleMode.NON_SEQUENTIAL, 30, full_window(slots), draw_kw=draw, split_cost=cost
+    )
+    result = engine.compute_plan(slots, params)
+    assert total_minutes(result) == 30 and len(result) == runs
+    assert sum(p.estimated_cost(draw) for p in result) == pytest.approx(
+        (0.07 if runs == 1 else 0.05) * draw
+    )
+
+
+def test_switch_cost_retains_minimum_before_midnight_and_cap():
+    slots = make_slots(
+        datetime(2026, 1, 1, 23, tzinfo=UTC), [0.31, 0.33, 0.32, 0.6, 0.01, 0.5, 0.01]
+    )
+    params = LoadParams(
+        ScheduleMode.NON_SEQUENTIAL,
+        90,
+        full_window(slots),
+        draw_kw=0.5,
+        split_cost=0.05,
+        min_service_minutes=30,
+        min_service_by=slots[3].end,
+        cap=0.22,
+    )
+    result = engine.compute_plan(slots, params)
+    assert total_minutes(result) == 60
+    # Spending 3.5 cents more on the guaranteed pair joins it to the
+    # first affordable quarter after midnight, saving a 5-cent start.
+    assert result[0].start == slots[2].start and result[0].end == slots[4].end
+    assert [p.start for p in result[1:]] == [slots[6].start]
+    params.split_cost = 0.01
+    result = engine.compute_plan(slots, params)
+    assert result[0].start == slots[0].start and result[0].end == slots[1].end
+    assert [p.start for p in result[1:]] == [slots[4].start, slots[6].start]
+
+
+def test_switch_cost_does_not_move_cheap_minimum_past_midnight():
+    slots = make_slots(
+        datetime(2026, 1, 1, 23, 15, tzinfo=UTC), [0.12, 0.8, 0.13, 0.01, 0.01, 0.01]
+    )
+    params = LoadParams(
+        ScheduleMode.NON_SEQUENTIAL,
+        45,
+        full_window(slots),
+        draw_kw=0.5,
+        split_cost=0.05,
+        min_service_minutes=30,
+        min_service_by=slots[2].end,
+        cap=0.22,
+    )
+    result = engine.compute_plan(slots, params)
+    assert total_minutes(result) == 45
+    assert result[0].start == slots[0].start and result[1].start == slots[2].start
+
+
+def test_switch_cost_does_not_bridge_tariff_gap_or_overbuy():
+    slots = make_slots(datetime(2026, 1, 1, tzinfo=UTC), [0.01, 0.5, 0.01, 0.15])
+    params = LoadParams(
+        ScheduleMode.NON_SEQUENTIAL, 30, full_window(slots), draw_kw=0.4, split_cost=0.05
+    )
+    result = engine.compute_plan([slots[0], *slots[2:]], params)
+    assert len(result) == 1 and result[0].start == slots[2].start and total_minutes(result) == 30
+    params.target_minutes = 0
+    assert engine.compute_plan(slots, params) == []
+
+
+def test_running_quarter_is_pinned_and_subsequent_start_has_a_cost():
+    slots = make_slots(datetime(2026, 1, 1, tzinfo=UTC), [0.4, 0.15, 0.1, 0.1])
+    params = LoadParams(
+        ScheduleMode.NON_SEQUENTIAL,
+        30,
+        (slots[0].start + timedelta(minutes=10), slots[-1].end),
+        draw_kw=1,
+        split_cost=0.05,
+        running_minutes=10,
+        finish_quarter_until=slots[0].end,
+    )
+    result = engine.compute_plan(slots, params)
+    assert len(result) == 1 and result[0].end == slots[1].end and total_minutes(result) == 20
+    params.target_minutes = 0
+    assert total_minutes(engine.compute_plan(slots, params)) == 5
+    params.window = (slots[1].start, slots[-1].end)
+    assert engine.compute_plan(slots, params) == []
+
+
+def test_group_can_start_seconds_after_boundary_and_preserves_solar_price():
+    slots = make_slots(
+        datetime(2026, 1, 1, tzinfo=UTC),
+        [0.13, 0.3, 0.5, 0.1],
+        sell=[0, 0.01, 0, 0],
+        excess=[0, 1, 0, 0],
+    )
+    params = LoadParams(
+        ScheduleMode.NON_SEQUENTIAL,
+        30,
+        (slots[0].start + timedelta(seconds=2), slots[-1].end),
+        draw_kw=1,
+        split_cost=0.05,
+        solar_enabled=True,
+    )
+    result = engine.compute_plan(slots, params)
+    assert len(result) == 1 and result[0].start == params.window[0]
+    assert result[0].source == RunSource.MIXED and result[0].end == slots[1].end
+
+
+def test_rolling_window_tail_does_not_buy_a_third_run():
+    slots = make_slots(datetime(2026, 1, 1, tzinfo=UTC), [0.1, 0.11, 0.4, 0.01])
+    params = LoadParams(
+        ScheduleMode.NON_SEQUENTIAL,
+        30,
+        (slots[0].start, slots[-1].start + timedelta(minutes=6)),
+        draw_kw=1,
+        split_cost=0.05,
+    )
+    result = engine.compute_plan(slots, params)
+    assert total_minutes(result) == 30 and len(result) == 1

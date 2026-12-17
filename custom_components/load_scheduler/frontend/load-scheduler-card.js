@@ -853,7 +853,7 @@ function reserveHtml(hass, r) {
   const ready = reservePercent(r.ready_pct);
   const floor = reservePercent(r.floor_pct);
   if (charge || ready) {
-    const parts = [charge && `Charge ${charge}`, ready && `${ready} needed`].filter(Boolean);
+    const parts = [charge && `Charge now ${charge}`, ready && `Preferred target ${ready}`].filter(Boolean);
     lines.push(`<div>${parts.join(" · ")}</div>`);
   } else if (["ok", "shortfall", "critical"].includes(r.status)) {
     lines.push("<div>Tank charge and required charge unavailable</div>");
@@ -862,8 +862,12 @@ function reserveHtml(hass, r) {
   if (after) {
     const showers = Number.isInteger(r.showers) && r.showers >= 0
       ? `${r.showers} shower${r.showers === 1 ? "" : "s"}` : "showers";
+    const use = reservePercent(r.shower_use_pct);
+    if (use && floor) {
+      lines.push(`<div>Allowance for ${showers} · ${use} of the tank, with ${floor} left afterward</div>`);
+    }
     const comparison = floor && (r.after_showers_pct < r.floor_pct ? ` · below ${floor} floor` : ` · meets ${floor} floor`);
-    lines.push(`<div>After ${showers}, ${after} left${comparison}</div>`);
+    lines.push(`<div>After ${showers} now, ${after} left${comparison}</div>`);
   } else if (floor) {
     lines.push(`<div>After-shower floor ${floor}</div>`);
   }
@@ -890,7 +894,7 @@ function reserveHtml(hass, r) {
   } else if (age) {
     lines.push(`<div>${age}</div>`);
   }
-  if (Number.isFinite(r.split_cost)) lines.push(`<div>Planning cost per extra run €${r.split_cost.toFixed(2)}</div>`);
+  if (Number.isFinite(r.split_cost)) lines.push(`<div>Planning cost per extra run €${r.split_cost.toFixed(Number.isInteger(r.split_cost * 100) ? 2 : 3)}</div>`);
   if (typeof r.explanation === "string" && r.explanation.trim()) lines.push(`<div>${esc(r.explanation)}</div>`);
   const chart = reserveProjectionHtml(hass, r.projection, r.floor_pct);
   const settings = r.mode === "unified" && !["disabled", "unsupported"].includes(r.status)
@@ -1187,14 +1191,14 @@ class LoadSchedulerCard extends HTMLElement {
     const color = `hsl(${hue.toFixed(0)}, ${sat.toFixed(0)}%, 48%)`;
     const ta = ts.attributes || {};
     const charging = a.heating === true;
-    let tip = "Estimated tank charge";
+    let tip = `Estimated tank charge now · ${Math.round(pct)}%`;
     if (typeof ta.showers_left === "number" && isFinite(ta.showers_left)) {
       tip += ` · ~${Math.round(ta.showers_left)} showers left`;
     }
     if (ta.calibrated === false) tip += " (calibrating…)";
     return `<button type="button" class="tank" data-action="more-info" data-entity="${esc(
       item.tank_charge,
-    )}" title="${esc(tip)}">
+    )}" title="${esc(tip)}" aria-label="${esc(tip)}">
       <div class="bar"><div class="fill${charging ? " charging" : ""}" style="width:${pct.toFixed(
         0,
       )}%; --tank-color:${color}"></div></div>
@@ -1245,9 +1249,17 @@ class LoadSchedulerCard extends HTMLElement {
         ? "—" : fmtDuration(a.delivered_minutes);
       const warning = dayWarning(a);
       const mark = warning ? `<span class="warning" role="img" aria-label="${esc(warning)}" title="${esc(warning)}"> !</span>` : "";
-      const goal = a.reserve?.projection?.length
-        ? metric("Reserve", reservePercent(a.reserve.ready_pct) + mark)
-        : metric("Target", this._targetText(id, a) + mark);
+      let goal;
+      if (a.reserve?.projection?.length) {
+        const now = Date.now();
+        const run = a.periods.find(p => Date.parse(p.end) > now);
+        const running = run && Date.parse(run.start) <= now;
+        const time = run && Date.parse(running ? run.end : run.start);
+        const clock = Number.isFinite(time) ? esc(cardClock(this._hass, time)) : "—";
+        goal = metric(running ? "Until" : "Next", clock + mark);
+      } else {
+        goal = metric("Target", this._targetText(id, a) + mark);
+      }
       body = goal + metric("Today", today);
       flag = tileStatus(a);
     }
@@ -1765,7 +1777,7 @@ class LoadSchedulerCard extends HTMLElement {
           a.current_effective_price,
           a.enabled, a.status, a.solar_enabled,
           it.entity === this._selected ? JSON.stringify([a.rationale, c, this._whyOpen ? a.reserve : null]) : "",
-          a.running,
+          !!a.reserve?.projection?.length, a.running,
           a.friendly_name,
           a.target_minutes,
           a.delivered_minutes,
@@ -1913,6 +1925,7 @@ function targetsHtml(a, sym) {
       `${fmtDuration(c.min_service_minutes)} (${fmtDuration(a.min_service_remaining)} left)`,
     ]);
   }
+  if (c.split_cost > 0 && !a.reserve?.projection?.length) pairs.push(["Switching cost", `€${esc(c.split_cost)} per start (planning only)`]);
   if (c.cap != null) pairs.push(["Price cap", `${sym}${esc(c.cap)}/kWh`]);
   if (c.keep_on_price != null) pairs.push(["Keep on at buy price", `≤ ${sym}${esc(c.keep_on_price)}/kWh`]);
   const days = dayTotals(a);
@@ -2080,9 +2093,11 @@ function scheduledSentence(r, a, c, sym) {
   let s =
     c.mode === "sequential"
       ? `Booked the cheapest continuous ${fmtDuration(mins)}`
-      : `Booked the cheapest ${fmtDuration(mins)}`;
+      : c.split_cost > 0
+        ? `Planned ${fmtDuration(mins)} with a €${esc(c.split_cost)} preference per start`
+        : `Booked the cheapest ${fmtDuration(mins)}`;
   if (r.cap != null && !c.min_service_minutes) s += ` at or below your ${sym}${esc(r.cap)}/kWh cap`;
-  if (r.cheapest_cost != null) s += ` (cheapest ${priceText(sym, r.cheapest_cost)})`;
+  if (!c.split_cost && r.cheapest_cost != null) s += ` (cheapest ${priceText(sym, r.cheapest_cost)})`;
   if (Number.isFinite(a.est_cost)) s += ` — about ${sym}${a.est_cost.toFixed(2)}`;
   parts.push(s + ".");
 

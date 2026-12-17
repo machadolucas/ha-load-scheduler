@@ -35,7 +35,10 @@ def snapshot(now, target="number.target"):
 
 
 @pytest.mark.parametrize("active", [False, True])
-async def test_one_plan_only_when_enabled(hass, active):
+async def test_one_plan_only_when_enabled(hass, active, freezer):
+    # With a flat tariff, a fresh start is legitimate early in a quarter.
+    # Test the emergency override with only five minutes left in this one.
+    freezer.move_to(datetime(2026, 1, 1, 12, 10, tzinfo=UTC))
     on = async_mock_service(hass, "homeassistant", "turn_on")
     async_mock_service(hass, "homeassistant", "turn_off")
     hass.states.async_set("switch.heater", "off")

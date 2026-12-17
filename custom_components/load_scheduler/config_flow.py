@@ -303,6 +303,15 @@ def _load_schema(defaults: dict) -> vol.Schema:
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain=["switch", "input_boolean"])
             ),
+            vol.Optional("split_cost", description=suggest("split_cost")): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0,
+                    max=5,
+                    step=0.001,
+                    unit_of_measurement="€",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            ),
             vol.Optional(CONF_RESERVE_ENTITY, description=suggest(CONF_RESERVE_ENTITY)): _SENSOR,
             vol.Optional(
                 CONF_RESERVE_ACTIVE, default=defaults.get(CONF_RESERVE_ACTIVE, False)
@@ -324,7 +333,6 @@ def _load_schema(defaults: dict) -> vol.Schema:
                     ("comfort_pct", 2, 100, 1, "%"),
                     ("full_pct", 2, 100, 1, "%"),
                     ("calibration_days", 1, 30, 1, "d"),
-                    ("split_cost", 0, 5, 0.01, "€"),
                 )
             },
             vol.Optional(
@@ -521,6 +529,16 @@ class LoadSubentryFlowHandler(ConfigSubentryFlow):
     def _validate(self, data: dict) -> dict[str, str]:
         """Field errors for a load's settings (empty when valid)."""
         errors: dict[str, str] = {}
+        if data.get("split_cost") and (
+            not 0 < data["split_cost"] <= 5
+            or not data.get(CONF_DRAW_KW)
+            or not isfinite(data[CONF_DRAW_KW])
+            or data[CONF_DRAW_KW] <= 0
+            or data.get(CONF_MODE, MODE_NON_SEQUENTIAL) != MODE_NON_SEQUENTIAL
+            or data.get(CONF_MIN_RUN)
+            or data.get(CONF_MIN_OFF)
+        ):
+            errors["split_cost"] = "invalid_split_cost"
         if not reserve.Policy.from_config(data).valid():
             errors["comfort_pct"] = "invalid_policy"
         if data.get(CONF_RESERVE_ACTIVE) or data.get(CONF_RESERVE_ENTITY):

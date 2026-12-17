@@ -1396,7 +1396,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     if solar and residual
                     else base_slots
                 )
-                if multi_run or forecast:
+                if multi_run or forecast or params.split_cost > 0:
                     # Keep time-expanded searches off the event loop.
                     if forecast:
                         periods, info = await self.hass.async_add_executor_job(

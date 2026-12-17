@@ -328,6 +328,7 @@ def evaluate(f: Forecast, slots, params, policy, now, boost_until=None):
         "ready_pct": round(ready / unit, 1),
         "floor_pct": f.floor,
         "showers": f.showers,
+        "shower_use_pct": round(f.showers * f.shower_kwh / unit, 1),
         "full_pct": policy.full_pct,
         "calibration_days": policy.calibration_days,
         "comfort_pct": policy.comfort_pct,

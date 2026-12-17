@@ -184,6 +184,21 @@ has **no Home Assistant dependency** and is tested in isolation.
 MIT © Lucas Machado
 
 
+## Per-load switching cost
+
+In **Settings → Devices & services → Load Scheduler**, reconfigure each
+scattered load and set **Switching cost per start** in euros. Enter 0 to
+disable grouping. Blank defaults to zero for ordinary loads and €0.05 for
+stored heat planning. A positive load power and no minimum on/off times
+are required. The setting accepts increments of €0.001.
+
+For example, at €0.05 an extra start needs to save more than five cents
+for the same scheduled runtime. The planner values electricity at the
+effective price including solar. The preference is excluded from reported
+energy cost. The daily minimum, price cap, temperature protection, manual
+overrides and solar diversion still apply. The actual relay may switch
+more often than the scheduled periods suggest.
+
 ## Stored heat planning (optional)
 
 In **Settings → Devices & services → Load Scheduler**, reconfigure the load.
@@ -203,6 +218,10 @@ explicitly enabled. The old comparison and its recorder attributes are retired.
 | Planning cost per extra run | €0.05 | Discourage switching for small savings |
 | Predictor shower settings | 2 × 90 L at 40°C, 35% left | Set the preferred reserve in the predictor's load form |
 
+The percentage and bar on the tile show estimated charge now. **Next**
+shows the next planned start and **Until** shows a current run's end.
+**Today** is measured runtime since local midnight. The preferred target
+covers expected shower use plus the desired remainder.
 **Why?** shows one plan, forecast quality, estimated charge, buy prices and
 heating periods. The buffer is a preference. Expensive hours can temporarily
 leave less than the desired number of showers. Charge estimates cannot

@@ -196,6 +196,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
                 "priority": cfg.priority,
                 "cap": cfg.cap,
                 "keep_on_price": cfg.keep_on_price,
+                "split_cost": cfg.split_cost,
                 "min_service_minutes": cfg.min_service_minutes,
                 "min_run_minutes": cfg.min_run_minutes,
                 "min_off_minutes": cfg.min_off_minutes,

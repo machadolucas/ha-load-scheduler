@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.26.0 — 2026-12-17
+
+- Adjust switching cost independently for each scattered load. Plans can
+  group nearby quarters while preserving daily service and cap exceptions.
+  The switching preference is excluded from the estimated electricity bill.
+- Show a tank's next scheduled start or current run end on the compact tile.
+  Explain the shower allowance and desired remainder under Why.
+
 ## 0.25.0 — 2026-12-17
 
 - Replace the shadow comparison with one opt-in stored heat plan. Requires

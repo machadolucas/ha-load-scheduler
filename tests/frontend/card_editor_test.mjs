@@ -934,7 +934,7 @@ console.log("compact schedule layout and interaction");
       mode:"unified", status:"shortfall", charge_pct:61.5, ready_pct:80, floor_pct:35,
       comfort_pct:30, emergency_pct:20, showers:2, after_showers_pct:20, projected_low_pct:45,
       next_deadline:"2026-04-05T19:00:00Z", reason:"recovery", calibration_due:"2026-04-06T16:30:00Z",
-      split_cost:0.05, anchor_age_hours:36, quality:"degraded", shortfall_minutes:25,
+      split_cost:0.05, shower_use_pct:45, anchor_age_hours:36, quality:"degraded", shortfall_minutes:25,
       explanation:"Tank needs <more> heat & time.",
       projection:[
         {at:"2026-04-05T12:00:00Z", charge_pct:61.5, buy:-0.02, heating:false},
@@ -947,12 +947,21 @@ console.log("compact schedule layout and interaction");
     action("why");
     apply({reserve});
     check(!html().includes("Hot water reserve"), "reserve uses no space when Why is closed");
+    check(html().includes(">Next</span>") && html().includes(">22:00</span>") &&
+      html().includes(">62%</span>") && !html().includes(">80%</span>") && !html().includes(">Reserve</span>"),
+      "tile shows the actual charge and next start instead of two percentages");
+    apply({reserve,periods:[{...period,start:"2026-04-05T11:00:00Z"}]});
+    check(html().includes(">Until</span>") && html().includes(">00:00</span>"), "active tank run shows its planned end");
+    apply({reserve,periods:[]});
+    check(html().includes(">Next</span>") && html().includes(">—</span>"), "tank with no planned run leaves the next time empty");
+    apply({reserve});
     action("why");
     check(html().includes("Mandatory deadline Sun 19:00 · Tank recovery") &&
       html().includes("Planned runs") && html().includes("22:00") && !html().includes("Shadow mode"),
       "the single schedule retains its actual planned run and displays the reserve deadline");
-    check(html().includes("Charge 61.5% · 80% needed") &&
-      html().includes("After 2 showers, 20% left · below 35% floor") &&
+    check(html().includes("Charge now 61.5% · Preferred target 80%") &&
+      html().includes("Allowance for 2 showers · 45% of the tank, with 35% left afterward") &&
+      html().includes("After 2 showers now, 20% left · below 35% floor") &&
       html().includes("Projected low before heating 45%") &&
       html().includes("Comfort 30% · Emergency 20%") &&
       html().includes("Calibration due Mon 16:30") &&
@@ -983,7 +992,7 @@ console.log("compact schedule layout and interaction");
     apply({reserve:{mode:"unified", status:"unavailable", charge_pct:null, next_deadline:"invalid",
       projection:[{at:"invalid",charge_pct:0,buy:0}]}});
     check(html().includes("Reserve forecast unavailable") && html().includes("Charge projection unavailable") &&
-      !html().includes("Charge 0%") && !html().includes("Mandatory deadline"),
+      !html().includes("Charge now 0%") && !html().includes("Mandatory deadline"),
       "missing or malformed telemetry never yields a date or zero charge");
     apply({});
     check(!html().includes("Hot water reserve"), "older schedule sensors omit the reserve section");
