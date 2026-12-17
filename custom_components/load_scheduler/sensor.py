@@ -135,16 +135,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
         return {
             **self.coordinator.actuator.decision_attributes(self._subentry_id),
             "periods": static["periods"],
-            # Keep compact comparison points in history without recording
-            # the full forecast or period list every five minutes.
-            **(
-                {
-                    "reserve": plan.reserve,
-                    "reserve_review": {k: v for k, v in plan.reserve.items() if k != "periods"},
-                }
-                if plan.reserve
-                else {}
-            ),
+            **({"reserve": plan.reserve} if plan.reserve else {}),
             "running": active is not None,
             # Actual controlled-entity / element state, for the card's dot:
             # active = the switch is on; heating = the element is actually drawing

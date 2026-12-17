@@ -652,6 +652,7 @@ function dayWarning(a) {
   if (!d || a.config?.mode === "informational" || !a.config?.controlled_entity ||
       a.enabled === false || ["unavailable", "last_known", "none"].includes(a.delivery_source)) return "";
   const minimum = d.minimum_shortfall >= 0.5;
+  if (!minimum && a.reserve?.projection?.length) return "";
   const missing = minimum ? d.minimum_shortfall : d.target_shortfall;
   if (!Number.isFinite(missing) || missing < 0.5) return "";
   const goal = minimum ? "Daily minimum" : "Target";
@@ -726,18 +727,120 @@ const RESERVE_REASON = {
   recovery: "Tank recovery",
   calibration: "Tank calibration",
   reserve: "Shower reserve",
+  economy: "Lower-cost heating",
 };
 const RESERVE_CSS = `
   .reserve { margin-top:6px; border-top:1px solid var(--divider-color,#8884);
     padding-top:6px; color:var(--secondary-text-color); line-height:1.45; }
-  .reserve strong { color:var(--primary-text-color); font-weight:600; }
+  .reserve .reserve-title { color:var(--primary-text-color); font-weight:600; }
   .reserve .reserve-warning { color:var(--warning-color,#ec9400); font-weight:600; }
+  .reserve-chart { margin:8px 0; max-width:32rem; font-size:max(11px,.92em);
+    --reserve-charge:var(--primary-color,#1579a9);
+    --reserve-price:var(--secondary-text-color,#626b70);
+    --reserve-heat:var(--warning-color,#e88513); }
+  .reserve-chart figcaption { color:var(--primary-text-color); font-weight:500; margin-bottom:3px; }
+  .reserve-chart svg { display:block; width:100%; height:104px; }
+  .reserve-chart .guides { fill:none; stroke:var(--divider-color,#8884); stroke-width:1; }
+  .reserve-chart .charge, .reserve-chart .price, .reserve-chart .floor {
+    fill:none; stroke-linecap:round; stroke-linejoin:round; }
+  .reserve-chart .charge { stroke:var(--reserve-charge); stroke-width:2.4; }
+  .reserve-chart .charge-point { fill:var(--reserve-charge); }
+  .reserve-chart .price { stroke:var(--reserve-price); stroke-width:1.5; }
+  .reserve-chart .floor { stroke:var(--reserve-charge); stroke-dasharray:3 4; opacity:.65; }
+  .reserve-chart .heat { fill:var(--reserve-heat); opacity:.24; }
+  .reserve-times { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px;
+    font-variant-numeric:tabular-nums; line-height:1.25; }
+  .reserve-times span:nth-child(2) { text-align:center; }
+  .reserve-times span:last-child { text-align:right; }
+  .reserve-key { display:flex; flex-wrap:wrap; gap:0 10px; margin-top:4px; }
+  .reserve-key > span { display:inline-flex; align-items:baseline; gap:4px; }
+  .reserve-key .charge, .reserve-key .price, .reserve-key .heat, .reserve-key .floor { color:var(--secondary-text-color); }
+  .reserve-key .charge::before, .reserve-key .price::before, .reserve-key .heat::before, .reserve-key .floor::before {
+    content:""; width:9px; border-top:2px solid var(--reserve-charge); align-self:center; }
+  .reserve-key .price::before { border-color:var(--reserve-price); }
+  .reserve-key .heat::before { border-color:var(--reserve-heat); }
+  .reserve-key .floor::before { border-top-style:dashed; }
+  .reserve-settings { margin-top:6px; }
 `;
+
+function reserveDateTime(hass, time) {
+  return `${cardFormat(hass, time, "day")} ${cardClock(hass, time)}`;
+}
+
+function reservePercent(value) {
+  return Number.isFinite(value) ? `${Math.round(value * 10) / 10}%` : "";
+}
+
+function reserveProjectionHtml(hass, projection, floor) {
+  if (!Array.isArray(projection)) return "";
+  const byTime = new Map();
+  for (const point of projection) {
+    const time = Date.parse(point?.at);
+    if (Number.isFinite(time)) byTime.set(time, point);
+  }
+  const times = [...byTime.keys()].sort((a, b) => a - b);
+  const first = times[0], last = times.at(-1);
+  const horizon = last - first;
+  if (!(horizon > 0)) return "<div>Charge projection unavailable</div>";
+  const points = times.map(time => byTime.get(time));
+  const charges = points.map(p => p.charge_pct).filter(Number.isFinite);
+  const prices = points.slice(0, -1).map(p => p.buy).filter(Number.isFinite);
+  if (!charges.length && !prices.length) return "<div>Charge and buy price projections unavailable</div>";
+  const lowPrice = prices.length ? Math.min(...prices) : 0;
+  const highPrice = prices.length ? Math.max(...prices) : 0;
+  const x = time => (2 + 316 * (time - first) / horizon).toFixed(2);
+  const chargeY = pct => (65 - 63 * Math.min(100, Math.max(0, pct)) / 100).toFixed(2);
+  const priceY = price => (highPrice === lowPrice ? 85 : 100 - 25 * (price - lowPrice) / (highPrice - lowPrice)).toFixed(2);
+  const chargePath = points.map((point, i) => {
+    if (!Number.isFinite(point.charge_pct)) return "";
+    const y = chargeY(point.charge_pct);
+    const command = Number.isFinite(points[i - 1]?.charge_pct) ? "L" : "M";
+    return `${command}${x(times[i])} ${y}`;
+  }).join(" ");
+  const isolatedCharges = points.map((point, i) => Number.isFinite(point.charge_pct) &&
+    !Number.isFinite(points[i - 1]?.charge_pct) && !Number.isFinite(points[i + 1]?.charge_pct)
+    ? `<circle class="charge-point" cx="${x(times[i])}" cy="${chargeY(point.charge_pct)}" r="2"/>` : "").join("");
+  const pricePath = points.slice(0, -1).map((point, i) => {
+    if (!Number.isFinite(point.buy)) return "";
+    const y = priceY(point.buy);
+    const start = x(times[i]), end = x(times[i + 1]);
+    return Number.isFinite(points[i - 1]?.buy) ? `V${y} H${end}` : `M${start} ${y} H${end}`;
+  }).join(" ");
+  const heating = points.slice(0, -1).map((point, i) => point.heating === true
+    ? `M${x(times[i])} 2 H${x(times[i + 1])} V65 H${x(times[i])} Z` : "").join("").trim();
+  const floorY = charges.length && Number.isFinite(floor) ? chargeY(floor) : "";
+  const labels = [first, first + horizon / 2, last].map(time => reserveDateTime(hass, time));
+  const sym = currencySymbol(hass);
+  const priceRange = !prices.length ? "Buy price unavailable" : lowPrice === highPrice
+    ? `Buy price ${loadRate(sym, lowPrice)}`
+    : `Buy price ${loadRate(sym, lowPrice)} to ${loadRate(sym, highPrice)}`;
+  const chargeSummary = charges.length
+    ? `Projected charge ${reservePercent(Math.min(...charges))} to ${reservePercent(Math.max(...charges))}`
+    : "Charge projection unavailable";
+  const priceGaps = prices.length && prices.length < points.length - 1 ? " · partial forecast" : "";
+  const label = `${chargeSummary} from ${labels[0]} to ${labels[2]}. ${priceRange}${priceGaps}`;
+  const heading = `${Number((horizon / 3600000).toFixed(1))}h tank outlook`;
+  return `<figure class="reserve-chart"><figcaption>${heading}</figcaption>
+    <svg viewBox="0 0 320 104" preserveAspectRatio="none" role="img" aria-label="${esc(label)}">
+      <path class="guides" vector-effect="non-scaling-stroke" d="M2 2H318 M2 65H318 M2 72H318 M2 102H318 M160 2V102"/>
+      ${heating ? `<path class="heat" d="${heating}"/>` : ""}
+      ${floorY ? `<path class="floor" vector-effect="non-scaling-stroke" d="M2 ${floorY}H318"/>` : ""}
+      ${chargePath.trim() ? `<path class="charge" vector-effect="non-scaling-stroke" d="${chargePath.trim()}"/>` : ""}
+      ${isolatedCharges}
+      ${pricePath.trim() ? `<path class="price" vector-effect="non-scaling-stroke" d="${pricePath.trim()}"/>` : ""}
+    </svg>
+    <div class="reserve-times">${labels.map(label => `<span>${esc(label)}</span>`).join("")}</div>
+    <div class="reserve-key">
+      <span class="${charges.length ? "charge" : ""}">${charges.length ? "Tank charge (0–100%)" : chargeSummary}</span>
+      <span class="${prices.length ? "price" : ""}">${priceRange}${priceGaps}</span>
+      ${heating ? '<span class="heat">Planned heating</span>' : ""}
+      ${floorY ? `<span class="floor">${reservePercent(floor)} after-shower floor</span>` : ""}
+    </div>
+  </figure>`;
+}
 
 function reserveHtml(hass, r) {
   if (!r || typeof r !== "object" || Array.isArray(r)) return "";
-  const shadow = r.mode === "shadow";
-  const title = shadow ? "Hot water reserve · Shadow mode" : "Hot water reserve";
   const lines = [];
   if (Object.hasOwn(RESERVE_STATUS, r.status)) {
     const warning = ["shortfall", "critical", "unavailable"].includes(r.status);
@@ -746,49 +849,40 @@ function reserveHtml(hass, r) {
     lines.push(`<div${warning ? ' class="reserve-warning"' : ""}>${RESERVE_STATUS[r.status]}${shortfall}</div>`);
   }
 
-  const pct = n => Number.isFinite(n) ? `${Math.round(n * 10) / 10}%` : "";
-  const charge = pct(r.charge_pct);
-  const ready = pct(r.ready_pct);
-  const floor = pct(r.floor_pct);
+  const charge = reservePercent(r.charge_pct);
+  const ready = reservePercent(r.ready_pct);
+  const floor = reservePercent(r.floor_pct);
   if (charge || ready) {
     const parts = [charge && `Charge ${charge}`, ready && `${ready} needed`].filter(Boolean);
     lines.push(`<div>${parts.join(" · ")}</div>`);
   } else if (["ok", "shortfall", "critical"].includes(r.status)) {
     lines.push("<div>Tank charge and required charge unavailable</div>");
   }
-  const after = pct(r.after_showers_pct);
+  const after = reservePercent(r.after_showers_pct);
   if (after) {
     const showers = Number.isInteger(r.showers) && r.showers >= 0
       ? `${r.showers} shower${r.showers === 1 ? "" : "s"}` : "showers";
     const comparison = floor && (r.after_showers_pct < r.floor_pct ? ` · below ${floor} floor` : ` · meets ${floor} floor`);
     lines.push(`<div>After ${showers}, ${after} left${comparison}</div>`);
   } else if (floor) {
-    lines.push(`<div>Reserve floor ${floor}</div>`);
+    lines.push(`<div>After-shower floor ${floor}</div>`);
   }
-  const low = pct(r.projected_low_pct);
-  if (low) {
-    lines.push(`<div>${shadow ? "Simulated low before heating" : "Projected low before heating"} ${low}</div>`);
+  const low = reservePercent(r.projected_low_pct);
+  if (low) lines.push(`<div>Projected low before heating ${low}</div>`);
+  const comfort = reservePercent(r.comfort_pct);
+  const emergency = reservePercent(r.emergency_pct);
+  if (comfort || emergency) {
+    const limits = [comfort && `Comfort ${comfort}`, emergency && `Emergency ${emergency}`].filter(Boolean);
+    lines.push(`<div>${limits.join(" · ")}</div>`);
   }
 
-  const dateTime = time => `${cardFormat(hass, time, "day")} ${cardClock(hass, time)}`;
   const deadline = Date.parse(r.next_deadline);
   if (Number.isFinite(deadline)) {
     const reason = Object.hasOwn(RESERVE_REASON, r.reason) ? ` · ${RESERVE_REASON[r.reason]}` : "";
-    lines.push(`<div>${shadow ? "Simulated deadline" : "Mandatory deadline"} ${esc(dateTime(deadline))}${reason}</div>`);
+    lines.push(`<div>${r.reason === "economy" ? "Planned by" : "Mandatory deadline"} ${esc(reserveDateTime(hass, deadline))}${reason}</div>`);
   }
-  const next = Array.isArray(r.periods) ? r.periods
-    .map(p => ({ start: Date.parse(p?.start), end: Date.parse(p?.end) }))
-    .filter(p => p.start < p.end && p.end > Date.now())
-    .sort((a, b) => a.start - b.start)[0] : null;
-  if (next) {
-    const sameDay = cardFormat(hass, next.start, "date") === cardFormat(hass, next.end, "date");
-    const start = next.start <= Date.now() ? (shadow ? "would be running now" : "scheduled now") : dateTime(next.start);
-    const end = sameDay ? cardClock(hass, next.end) : dateTime(next.end);
-    lines.push(`<div>${shadow ? "Simulated reserve heating" : "Planned reserve heating"} · ${esc(start)} to ${esc(end)}</div>`);
-  }
-  if (Number.isFinite(r.extra_cost)) {
-    lines.push(`<div>${shadow ? "Simulated extra cost" : "Estimated extra cost"} €${r.extra_cost.toFixed(2)}</div>`);
-  }
+  const due = Date.parse(r.calibration_due);
+  if (Number.isFinite(due)) lines.push(`<div>Calibration due ${esc(reserveDateTime(hass, due))}</div>`);
   const age = Number.isFinite(r.anchor_age_hours) && r.anchor_age_hours >= 0
     ? `Last tank calibration ${fmtDuration(r.anchor_age_hours * 60)} ago` : "";
   if (r.quality === "degraded") {
@@ -796,7 +890,13 @@ function reserveHtml(hass, r) {
   } else if (age) {
     lines.push(`<div>${age}</div>`);
   }
-  return `<section class="reserve"><strong>${title}</strong>${lines.join("") || "<div>Reserve details unavailable</div>"}</section>`;
+  if (Number.isFinite(r.split_cost)) lines.push(`<div>Planning cost per extra run €${r.split_cost.toFixed(2)}</div>`);
+  if (typeof r.explanation === "string" && r.explanation.trim()) lines.push(`<div>${esc(r.explanation)}</div>`);
+  const chart = reserveProjectionHtml(hass, r.projection, r.floor_pct);
+  const settings = r.mode === "unified" && !["disabled", "unsupported"].includes(r.status)
+    ? '<div class="reserve-settings">Reconfigure the load to set urgency, comfort and full-charge levels, maximum days between calibrations, the forecast horizon and splitting. Reconfigure the tank predictor to set the reserve shower count, litres per shower and after-shower goal.</div>' : "";
+  return `<section class="reserve"><strong class="reserve-title">Hot water reserve</strong>
+    ${lines.join("") || "<div>Reserve details unavailable</div>"}${chart}${settings}</section>`;
 }
 
 // A requested state is never evidence of a relay response or of heating.
@@ -814,7 +914,7 @@ function currentSummary(a, upcoming, advisory) {
   if (!label || a.decision_rule === "idle") {
     detail = next ? `Next ${fmtRelative(next.start)}` :
       a.rationale?.skip_reason === "all_above_cap" && a.rationale.cap != null && !a.rationale.cap_qualifying_count ? "Above price cap" :
-      a.rationale?.skip_reason === "already_satisfied" && a.target_minutes > 0 &&
+      !a.reserve?.projection?.length && a.rationale?.skip_reason === "already_satisfied" && a.target_minutes > 0 &&
       a.delivery_source !== "unavailable" && a.remaining_minutes === 0 ?
         (a.delivery_provisional ? "Target met (provisional)" : "Target met") : "";
   }
@@ -1145,7 +1245,10 @@ class LoadSchedulerCard extends HTMLElement {
         ? "—" : fmtDuration(a.delivered_minutes);
       const warning = dayWarning(a);
       const mark = warning ? `<span class="warning" role="img" aria-label="${esc(warning)}" title="${esc(warning)}"> !</span>` : "";
-      body = metric("Target", this._targetText(id, a) + mark) + metric("Today", today);
+      const goal = a.reserve?.projection?.length
+        ? metric("Reserve", reservePercent(a.reserve.ready_pct) + mark)
+        : metric("Target", this._targetText(id, a) + mark);
+      body = goal + metric("Today", today);
       flag = tileStatus(a);
     }
     return `<ha-card class="tile${scheduled ? "" : " basic"}${selected ? " selected" : ""}" data-tile="${esc(id)}">
@@ -1799,10 +1902,10 @@ function targetsHtml(a, sym) {
   const c = a.config || {};
   const delivery = Object.hasOwn(DELIVERY_LABEL, a.delivery_source) ? DELIVERY_LABEL[a.delivery_source] : null;
   const pairs = [
-    ["Target", fmtDuration(a.target_minutes)],
+    [a.reserve?.projection?.length ? "Fallback target" : "Target", fmtDuration(a.target_minutes)],
     ["Done today", a.delivery_source === "unavailable" ? "—" : fmtDuration(a.delivered_minutes)],
     ["Measurement", delivery && (a.delivery_provisional ? `${delivery} · provisional` : delivery)],
-    ["Remaining", fmtDuration(a.remaining_minutes)],
+    ...(a.reserve?.projection?.length ? [] : [["Remaining", fmtDuration(a.remaining_minutes)]]),
   ];
   if (c.min_service_minutes) {
     pairs.push([
@@ -1890,6 +1993,9 @@ function rationaleText(a, sym) {
   }
   if (r.skip_reason === "disabled") {
     return "Scheduling is turned off for this load (its enable switch is off).";
+  }
+  if (a.reserve?.projection?.length) {
+    return "Heating follows the tank forecast. The runtime target is a fallback.";
   }
   if (r.skip_reason === "no_price_data") {
     return (a.periods || []).length

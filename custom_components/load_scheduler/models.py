@@ -52,6 +52,7 @@ from .const import (
     MODE_NON_SEQUENTIAL,
 )
 from .engine import LoadParams, ScheduleMode
+from .reserve import Policy
 from .windows import resolve_window
 
 
@@ -96,6 +97,7 @@ class LoadConfig:
     allow_mid_slot_start: bool = False
     reserve_entity: str | None = None
     reserve_active: bool = False
+    policy: Policy = Policy()
 
     @classmethod
     def from_subentry(cls, data: Mapping) -> LoadConfig:
@@ -104,13 +106,16 @@ class LoadConfig:
         return cls(
             name=data[CONF_NAME],
             reserve_entity=data.get(CONF_RESERVE_ENTITY),
+            policy=Policy.from_config(data),
             reserve_active=data.get(CONF_RESERVE_ACTIVE) is True,
             mode=ScheduleMode(data.get(CONF_MODE, MODE_NON_SEQUENTIAL)),
             target_minutes=float(data.get(CONF_TARGET_MINUTES, DEFAULT_TARGET_MINUTES)),
             earliest=_parse_time(data.get(CONF_EARLIEST)),
             deadline=_parse_time(data.get(CONF_DEADLINE)),
             horizon_hours=(
-                float(data[CONF_HORIZON_HOURS]) if data.get(CONF_HORIZON_HOURS) else None
+                float(data[CONF_HORIZON_HOURS])
+                if data.get(CONF_HORIZON_HOURS)
+                else (72 if data.get(CONF_RESERVE_ACTIVE) else None)
             ),
             runs_per_day=int(data.get(CONF_RUNS_PER_DAY, DEFAULT_RUNS_PER_DAY)),
             min_separation_minutes=float(data.get(CONF_MIN_SEPARATION, DEFAULT_MIN_SEPARATION)),

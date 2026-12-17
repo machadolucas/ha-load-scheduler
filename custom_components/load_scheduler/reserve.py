@@ -1,8 +1,8 @@
-"""Validate and evaluate a storage forecast without ever controlling a switch."""
+"""Plan one stored-energy trajectory using a linked loss forecast."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from . import engine
@@ -22,25 +22,47 @@ def _number(value, maximum=100.0) -> float:
 
 
 @dataclass(frozen=True)
-class Forecast:
-    """All requirements are cumulative additional kWh, never daily targets."""
+class Policy:
+    """User-adjustable preferences. Percentages describe the whole tank."""
 
+    emergency_pct: float = 20
+    comfort_pct: float = 30
+    full_pct: float = 100
+    calibration_days: float = 7
+    split_cost: float = 0.05
+
+    @classmethod
+    def from_config(cls, data):
+        return cls(**{name: float(data[name]) for name in cls.__annotations__ if name in data})
+
+    def valid(self):
+        return (
+            0 < self.emergency_pct < self.comfort_pct <= self.full_pct <= 100
+            and 1 <= self.calibration_days <= 30
+            and 0 <= self.split_cost <= 5
+        )
+
+
+@dataclass(frozen=True)
+class Forecast:
+    generated: datetime
     charge: float
     capacity: float
-    ready: float
     floor: float
     showers: int
     shower_kwh: float
-    anchor_age: float | None
+    anchor_age: float
     quality: str
     away: bool
-    urgent: bool
-    requirements: tuple[tuple[datetime, float, str], ...]
+    occupied: datetime | None
     losses: tuple[tuple[datetime, float], ...]
 
-    def loss_at(self, now, when):
-        start, previous = now, 0.0
-        for end, loss in self.losses:
+    def occupied_at(self, when):
+        return not self.away or (self.occupied is not None and when >= self.occupied)
+
+    def loss_at(self, when):
+        start, previous = self.losses[0]
+        for end, loss in self.losses[1:]:
             if end > when:
                 return previous + (loss - previous) * max(0, (when - start) / (end - start))
             start, previous = end, loss
@@ -50,183 +72,278 @@ class Forecast:
 def parse(data, target: str | None, now: datetime) -> Forecast | None:
     """Reject the entire snapshot on a bad timestamp, link, unit or value."""
     try:
-        if not target or data["version"] != 1 or data["target_entity"] != target:
+        if not target or data["version"] != 2 or data["target_entity"] != target:
             return None
         stamp = _instant(data["generated_at"])
         if not -60 <= (now - stamp).total_seconds() <= 300:
             return None
-        if data["quality"] not in ("normal", "degraded"):
-            return None
-        if not all(isinstance(data[key], bool) for key in ("away", "urgent")):
+        if data["quality"] not in ("normal", "degraded") or not isinstance(data["away"], bool):
             return None
         capacity = _number(data["capacity_kwh"], 100000)
-        floor, ready = _number(data["floor_pct"]), _number(data["ready_pct"])
         showers = _number(data["showers"], 100)
-        age = data.get("anchor_age_hours")
-        if capacity <= 0 or ready < floor or not showers.is_integer():
-            return None
-        if len(data["requirements"]) > 300 or not 0 < len(data["losses"]) <= 300:
-            return None
-        needs = []
-        for point in data["requirements"]:
-            by = _instant(point["by"])
-            reason = point["reason"]
-            if reason not in ("recovery", "calibration", "reserve"):
-                return None
-            if by > stamp + timedelta(hours=96) or (by < stamp and reason != "recovery"):
-                return None
-            amount = _number(point["kwh"], capacity * 10)
-            if needs and (by < needs[-1][0] or amount < needs[-1][1]):
-                return None
-            if amount:
-                needs.append((by, amount, reason))
-        if data["urgent"] and not any(r == "recovery" for _, _, r in needs):
+        if capacity <= 0 or not showers.is_integer() or not 2 <= len(data["losses"]) <= 300:
             return None
         losses = tuple(
             (_instant(row["by"]), _number(row["kwh"], capacity * 10)) for row in data["losses"]
         )
+        if losses[0] != (stamp, 0) or not now < losses[-1][0] <= stamp + timedelta(hours=72):
+            return None
         if any(b <= a or y < x for (a, x), (b, y) in zip(losses, losses[1:], strict=False)):
             return None
         return Forecast(
+            stamp,
             _number(data["charge_pct"]),
             capacity,
-            ready,
-            floor,
+            _number(data["floor_pct"]),
             int(showers),
             _number(data["shower_kwh"]),
-            None if age is None else _number(age, 1_000_000),
+            _number(data["anchor_age_hours"], 1_000_000),
             data["quality"],
             data["away"],
-            data["urgent"],
-            tuple(sorted(needs)),
+            _instant(data["occupied_at"]) if data["occupied_at"] is not None else None,
             losses,
         )
-    except (ValueError, KeyError, TypeError, OverflowError):
+    except (ValueError, KeyError, TypeError, OverflowError, AttributeError):
         return None
 
 
-def _cost(periods, draw):
-    amounts = [p.estimated_cost(draw) for p in periods]
-    return None if None in amounts else sum(amounts)
+# Cost of spending one hour one kWh below the preferred buffer. Waiting five
+# hours for a 5 cent/kWh discount is worthwhile while comfort is protected.
+_BUFFER_COST = 0.009
+_COMFORT_COST = 1.0
+_QUARTER = timedelta(minutes=15)
 
 
-def _minutes(periods, now, by):
-    return sum(max(0, (min(p.end, by) - max(now, p.start)).total_seconds() / 60) for p in periods)
+@dataclass(frozen=True)
+class Step:
+    start: datetime
+    end: datetime
+    cost: float | None
+    buy: float | None
+    source: engine.RunSource
+    loss: float
+    forced: bool
+
+    @property
+    def hours(self):
+        return (self.end - self.start).total_seconds() / 3600
 
 
-def _fill_gap(periods, now, by, missing):
-    """Fill the latest uncovered time, counting each earlier reservation once."""
-    additions = []
-    end = by
-    for p in reversed(periods):
-        if p.start >= end:
-            continue
-        if p.end < end:
-            start = max(p.end, now, end - timedelta(minutes=missing))
-            if start < end:
-                additions.append(engine.Period(start, end, avg_cost=None))
-                missing -= (end - start).total_seconds() / 60
-        end = min(end, p.start)
-        if missing <= 1e-6 or end <= now:
-            break
-    if missing > 1e-6 and end > now:
-        additions.append(
-            engine.Period(max(now, end - timedelta(minutes=missing)), end, avg_cost=None)
+def _steps(f, slots, params, now, boost_until):
+    """Include unknown prices explicitly. Only forced or emergency time can use them."""
+    end = min(params.window[1], f.losses[-1][0])
+    priced = engine._window_slots(engine._quarter_slots(slots), (now, end))
+    if priced:
+        end = min(end, priced[-1].end)
+    else:
+        end = min(end, now + _QUARTER)
+    cursor = now
+    i = 0
+    loss = f.loss_at(now)
+    while cursor < end:
+        while i < len(priced) and priced[i].end <= cursor:
+            i += 1
+        slot = priced[i] if i < len(priced) else None
+        if slot and slot.start <= cursor:
+            until = min(end, slot.end)
+            cost = engine.effective_cost(slot, params.draw_kw, params.solar_enabled)
+            source = engine._slot_source(slot, params.draw_kw, params.solar_enabled)
+        else:
+            until = min(cursor + _QUARTER, slot.start if slot else end)
+            cost, source = None, engine.RunSource.GRID
+        forced = bool(
+            params.running_minutes
+            and params.finish_quarter_until
+            and cursor < params.finish_quarter_until
         )
-    return engine.merge_periods([*periods, *additions])
+        if boost_until and cursor < boost_until:
+            until = min(until, boost_until)
+            forced = True
+        total = f.loss_at(until)
+        yield Step(
+            cursor,
+            until,
+            cost,
+            slot.buy if cost is not None else None,
+            source,
+            total - loss,
+            forced,
+        )
+        loss = total
+        cursor = until
 
 
-def evaluate(forecast: Forecast, slots, params, baseline, now, boost_until=None):
-    """Plan a separate candidate, including physical recovery when tariffs have gaps.
+def _choose(steps, params, policy, f, ready, due, initial):
+    """Shortest path over time, stored kWh, relay state and calibration.
 
-    Prior heating is in the tank balance. Only the normal daily target and floor
-    use delivered-today. Never subtract it a second time from the reserve.
+    The key groups equivalent paths to within half a purchased quarter.
+    Keep the actual energy (including clipped starts and thermostat saturation)
+    on each path. The bit mask reconstructs the one winning schedule.
     """
-    f = forecast
     draw = params.draw_kw
-    # Reject implausibly tiny draw values at the conversion boundary.
-    if not draw or draw < 0.001:
-        return baseline, {"status": "unsupported"}
-    end = params.window[1]
-    requirements = [
-        (by, kwh * 60 / draw, reason)
-        for by, kwh, reason in f.requirements
-        if by <= end or (f.urgent and reason == "recovery")
-    ]
-    urgent = next((minutes for _, minutes, why in requirements if why == "recovery"), 0)
-    forced = now + timedelta(minutes=min(urgent, f.capacity * 60 / draw)) if f.urgent else now
-    if boost_until:
-        forced = max(forced, boost_until)
-    forced = min(end, forced)
-    deadlines = tuple((by, minutes) for by, minutes, _ in requirements)
-    # Account for an explicit boost once in each comparison.
-    reference = (
-        engine.merge_periods([*baseline, engine.Period(now, boost_until)])
-        if boost_until
-        else baseline
+    unit = f.capacity / 100
+    emergency = policy.emergency_pct * unit
+    comfort = policy.comfort_pct * unit
+    full = policy.full_pct * unit
+    running = params.running_minutes > 0
+    floor = (
+        params.min_service_minutes
+        if params.min_service_minutes >= engine.TAIL_DEADBAND_MINUTES
+        else 0
     )
-    candidate = baseline
-    if deadlines and slots:
-        candidate = engine.compute_plan(
-            slots,
-            replace(
-                params, service_deadlines=deadlines, force_until=forced if forced > now else None
-            ),
+    midnight = params.min_service_by or steps[-1].end
+    calibrate = due <= steps[-1].end
+    # A deadline in the middle of a tariff interval uses the last complete
+    # interval before it. If already overdue, recover at the first opportunity.
+    deadline = max((s.end for s in steps if s.end <= due), default=steps[0].end)
+    # (score, energy, minutes still owed today, selected intervals)
+    paths = {(0, running, False, floor): (0.0, initial, floor, 0)}
+    for index, s in enumerate(steps):
+        hours = s.hours
+        energy = hours * draw
+        occupied = f.occupied_at(s.end)
+        price = s.cost
+        eligible = price is not None and (
+            (index == 0 and running)
+            or hours * 60
+            >= (engine.TAIL_DEADBAND_MINUTES if index else 15 - engine.TAIL_DEADBAND_MINUTES)
         )
-    # A deadline whose remaining slack is exhausted may span a missing
-    # tariff. Buy only the required part of the gap, never discretionary time.
-    # Preserve the normal failsafe when the entire price feed disappears.
-    if deadlines:
-        for by, minutes in deadlines:
-            if (by - now).total_seconds() <= minutes * 60:
-                forced = max(
-                    forced, now + timedelta(minutes=min(minutes, (end - now).total_seconds() / 60))
-                )
-        if (
-            forced > now
-            and _minutes(candidate, now, forced) + 1e-6 < (forced - now).total_seconds() / 60
-        ):
-            candidate = engine.merge_periods(
-                [*candidate, engine.Period(now, forced, avg_cost=None)]
-            )
-        for by, minutes in deadlines:
-            missing = minutes - _minutes(candidate, now, by)
-            if missing > 1e-6 and now < by <= end:
-                candidate = _fill_gap(candidate, now, by, missing)
+        next_paths = {}
+        for (_, was_on, calibrated, _), (score, stored, owed, mask) in paths.items():
+            urgent = occupied and stored <= emergency
+            forced = s.forced or urgent
+            needs_anchor = calibrate and not calibrated
+            for on in (True,) if forced else (False, True):
+                amount = stored - s.loss
+                value = score
+                remaining = owed
+                if on:
+                    if not forced and not (eligible and (stored < full or owed or needs_anchor)):
+                        continue
+                    if (
+                        not forced
+                        and params.cap is not None
+                        and price > params.cap
+                        and not owed
+                        and not (occupied and amount < comfort)
+                        and not needs_anchor
+                    ):
+                        continue
+                    amount += energy
+                    remaining = max(0, owed - hours * 60)
+                    value += (price or 0) * energy
+                    if not was_on:
+                        value += policy.split_cost
+                # Allow two minutes at the thermostat for confirmation.
+                hit = calibrated or (on and amount >= f.capacity + draw / 30)
+                # Daily service and a due calibration outrank savings. Using a
+                # penalty retains the best feasible path when time is short.
+                if remaining and s.end >= midnight:
+                    value += remaining * 100
+                    remaining = 0
+                if needs_anchor and not hit and s.end >= deadline:
+                    value += 100 * max(0, f.capacity + draw / 30 - amount)
+                amount = min(f.capacity, max(0, amount))
+                if occupied:
+                    value += hours * (
+                        _COMFORT_COST * max(0, comfort - amount)
+                        + _BUFFER_COST * max(0, ready - amount)
+                    )
+                key = (round(amount * 8 / draw), on, hit and calibrate, round(remaining, 3))
+                if key not in next_paths or value < next_paths[key][0]:
+                    next_paths[key] = (value, amount, remaining, mask | (int(on) << index))
+        paths = next_paths
+    # Give usable heat remaining at the horizon a conservative replacement
+    # value. Avoid draining at the edge or buying a whole tank at the last tick.
+    prices = sorted(s.cost for s in steps if s.cost is not None)
+    replacement = max(0, prices[len(prices) // 4]) if prices else 0
 
-    short = max([0.0] + [n - _minutes(candidate, now, by) for by, n in deadlines])
-    status = "critical" if f.charge < f.floor else "shortfall" if short > 0.01 else "ok"
-    by, _, reason = requirements[0] if requirements else (None, None, None)
-    projected = next((max(now, p.start) for p in candidate if p.end > now), end)
-    before, after = _cost(baseline, draw), _cost(candidate, draw)
-    if boost_until:
-        before = None  # forced runtime is priced separately when boosts are merged
-    real_start = next((max(now, p.start) for p in baseline if p.end > now), end)
-    if boost_until:
-        real_start = now
-    return candidate, {
-        "status": status,
+    def final(path):
+        value, amount, owed, _ = path
+        # Credit additional stored heat only at a discount to the cheaper
+        # quartile, leaving headroom when another cheap window is likely.
+        credit = min(amount, ready) + 0.75 * max(0, min(amount, full) - ready)
+        return value + owed * 100 - replacement * credit
+
+    return min(paths.values(), key=final)[3]
+
+
+def evaluate(f: Forecast, slots, params, policy, now, boost_until=None):
+    """Plan directly from the tank balance. Delivered time only offsets daily service."""
+    steps = list(_steps(f, slots, params, now, boost_until))
+    unit = f.capacity / 100
+    ready = min(
+        policy.full_pct * unit,
+        max(policy.comfort_pct * unit, f.floor * unit + f.showers * f.shower_kwh),
+    )
+    due = f.generated + timedelta(hours=24 * policy.calibration_days - f.anchor_age)
+    stored = max(0, f.charge * unit - f.loss_at(now))
+    mask = _choose(steps, params, policy, f, ready, due, stored)
+    points = []
+    periods = []
+    low = stored
+    shortfall = 0
+    for i, s in enumerate(steps):
+        on = bool(mask & (1 << i))
+        points.append(
+            {
+                "at": s.start.isoformat(),
+                "charge_pct": round(stored / unit, 1),
+                "buy": s.buy,
+                "heating": on,
+            }
+        )
+        if not periods:
+            low = min(low, stored)
+        if on:
+            periods.append(engine.Period(s.start, s.end, s.source, s.cost))
+        stored = max(0, min(f.capacity, stored - s.loss + (s.hours * params.draw_kw if on else 0)))
+        if f.occupied_at(s.end):
+            shortfall = max(shortfall, policy.comfort_pct * unit - stored)
+    points.append(
+        {
+            "at": steps[-1].end.isoformat(),
+            "charge_pct": round(stored / unit, 1),
+            "buy": None,
+            "heating": False,
+        }
+    )
+    if not periods:
+        low = min(low, stored)
+    critical = f.occupied_at(now) and f.charge <= policy.emergency_pct
+    reason = (
+        "recovery"
+        if critical or low < policy.comfort_pct * unit
+        else "reserve"
+        if low < ready
+        else "calibration"
+        if due <= steps[-1].end
+        else "economy"
+    )
+    return engine.merge_periods(periods), {
+        "status": "critical" if critical else "shortfall" if shortfall > 0 else "ok",
         "quality": f.quality,
         "anchor_age_hours": f.anchor_age,
         "charge_pct": round(f.charge, 1),
-        "ready_pct": f.ready,
+        "ready_pct": round(ready / unit, 1),
         "floor_pct": f.floor,
         "showers": f.showers,
-        "after_showers_pct": round(
-            max(0, f.charge - 100 * f.showers * f.shower_kwh / f.capacity), 1
-        ),
-        "projected_low_pct": round(
-            max(0, f.charge - 100 * f.loss_at(now, projected) / f.capacity), 1
-        ),
-        "baseline_low_pct": round(
-            max(0, f.charge - 100 * f.loss_at(now, real_start) / f.capacity), 1
-        ),
-        "baseline_shortfall_minutes": round(
-            max([0.0] + [n - _minutes(reference, now, due) for due, n in deadlines]), 1
-        ),
-        "next_deadline": by.isoformat() if by else None,
+        "full_pct": policy.full_pct,
+        "calibration_days": policy.calibration_days,
+        "comfort_pct": policy.comfort_pct,
+        "emergency_pct": policy.emergency_pct,
+        "split_cost": policy.split_cost,
+        "after_showers_pct": round(max(0, f.charge - f.showers * f.shower_kwh / unit), 1),
+        "projected_low_pct": round(low / unit, 1),
         "reason": reason,
-        "extra_cost": None if before is None or after is None else round(after - before, 4),
-        "shortfall_minutes": round(short, 1),
-        "periods": [{"start": p.start.isoformat(), "end": p.end.isoformat()} for p in candidate],
+        "next_deadline": None,
+        "calibration_due": due.isoformat(),
+        "shortfall_minutes": round(shortfall * 60 / params.draw_kw, 1),
+        "explanation": {
+            "recovery": "Restoring comfort first. Later quarters use the price forecast.",
+            "reserve": "Balancing the shower reserve against cheaper heating later.",
+            "calibration": "Allowing a full charge before the next calibration is due.",
+            "economy": "The estimated reserve allows waiting for lower prices.",
+        }[reason],
+        "projection": points,
     }

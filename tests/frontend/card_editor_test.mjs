@@ -931,37 +931,60 @@ console.log("compact schedule layout and interaction");
       html().includes("22 c/kWh") && html().includes("Above cap now") && html().includes("25m left"),
       "Why separates current buy, solar-adjusted effective price, cap and remaining minimum");
     const reserve = {
-      mode:"shadow", status:"shortfall", charge_pct:61.5, ready_pct:80, floor_pct:30, showers:2,
-      after_showers_pct:20, projected_low_pct:45, next_deadline:"2026-04-05T19:00:00Z",
-      reason:"recovery", extra_cost:0, anchor_age_hours:36, quality:"degraded", shortfall_minutes:25,
-      periods:[{ start:"2026-04-05T18:00:00Z", end:"2026-04-05T18:45:00Z" }],
+      mode:"unified", status:"shortfall", charge_pct:61.5, ready_pct:80, floor_pct:35,
+      comfort_pct:30, emergency_pct:20, showers:2, after_showers_pct:20, projected_low_pct:45,
+      next_deadline:"2026-04-05T19:00:00Z", reason:"recovery", calibration_due:"2026-04-06T16:30:00Z",
+      split_cost:0.05, anchor_age_hours:36, quality:"degraded", shortfall_minutes:25,
+      explanation:"Tank needs <more> heat & time.",
+      projection:[
+        {at:"2026-04-05T12:00:00Z", charge_pct:61.5, buy:-0.02, heating:false},
+        {at:period.start, charge_pct:45, buy:0, heating:true},
+        {at:period.end, charge_pct:95, buy:null, heating:false},
+        {at:"2026-04-06T06:00:00Z", charge_pct:90, buy:0.42, heating:false},
+        {at:"2026-04-08T12:00:00Z", charge_pct:57, buy:null, heating:false},
+      ],
     };
     action("why");
     apply({reserve});
     check(!html().includes("Hot water reserve"), "reserve uses no space when Why is closed");
     action("why");
-    check(html().includes("Hot water reserve · Shadow mode") &&
-      html().includes("Simulated reserve heating · Sun 18:00 to 18:45") &&
-      html().includes("Simulated deadline Sun 19:00 · Tank recovery") &&
-      html().includes("Planned runs") && html().includes("22:00") && !html().includes("Planned reserve heating"),
-      "shadow hours and deadline are hypothetical, while the actual plan retains its separate time");
+    check(html().includes("Mandatory deadline Sun 19:00 · Tank recovery") &&
+      html().includes("Planned runs") && html().includes("22:00") && !html().includes("Shadow mode"),
+      "the single schedule retains its actual planned run and displays the reserve deadline");
     check(html().includes("Charge 61.5% · 80% needed") &&
-      html().includes("After 2 showers, 20% left · below 30% floor") &&
-      html().includes("Simulated low before heating 45%") &&
-      html().includes("Simulated extra cost €0.00") &&
+      html().includes("After 2 showers, 20% left · below 35% floor") &&
+      html().includes("Projected low before heating 45%") &&
+      html().includes("Comfort 30% · Emergency 20%") &&
+      html().includes("Calibration due Mon 16:30") &&
+      html().includes("Planning cost per extra run €0.05") &&
       html().includes("Projected hot water shortfall · 25m of heating missing") &&
       html().includes("Reduced confidence in tank estimate · Last tank calibration 36h ago"),
-      "reserve explains required charge, post-shower floor, projected low, zero cost, shortfall and calibration quality");
-    apply({reserve:{...reserve, mode:"active", status:"critical", shortfall_minutes:0,
-      after_showers_pct:30, reason:"calibration", extra_cost:null}});
+      "reserve explains required charge, thresholds, projected low, calibration and shortfall");
+    check(html().includes("Tank needs &lt;more&gt; heat &amp; time.") &&
+      html().includes("Reconfigure the load") && html().includes("Reconfigure the tank predictor"),
+      "the card escapes the planner explanation and identifies where to change each setting");
+    check(html().includes("72h tank outlook") && html().includes('class="heat" d="M45.89 2 H54.67') &&
+      html().includes('class="price" vector-effect="non-scaling-stroke" d="M2.00 100.00 H45.89 V98.86 H54.67  M81.00') &&
+      html().includes("Buy price -2 c/kWh to 42 c/kWh · partial forecast") &&
+      html().includes('aria-label="Projected charge 45% to 95% from Sun 12:00 to Wed 12:00'),
+      "forecast aligns heating and price with the charge timeline, preserves negative and zero prices and leaves a gap for missing prices");
+    h.config = { ...h.config, time_zone:"Asia/Tokyo" };
+    apply({reserve});
+    check(html().includes("Sun 21:00") && html().includes("Wed 21:00"),
+      "chart times use the Home Assistant server time zone when preferred");
+    h.config = { ...h.config, time_zone:"UTC" };
+    apply({reserve:{...reserve, status:"critical", shortfall_minutes:0,
+      after_showers_pct:35, reason:"calibration",
+      projection:[{at:period.start,charge_pct:33},{at:period.end,charge_pct:null}]}});
     check(html().includes("Critical tank reserve") && html().includes("Mandatory deadline Sun 19:00 · Tank calibration") &&
-      html().includes("Planned reserve heating · Sun 18:00 to 18:45") &&
-      html().includes("30% left · meets 30% floor") && !html().includes("Simulated reserve heating"),
-      "a reserve-only update refreshes Why and distinguishes the active plan");
-    apply({reserve:{mode:"shadow", status:"unavailable", charge_pct:null, next_deadline:"invalid"}});
-    check(html().includes("Reserve forecast unavailable") && !html().includes("Charge 0%") &&
-      !html().includes("Simulated deadline") && !html().includes("Simulated extra cost"),
-      "missing or malformed telemetry never yields a date, zero charge or zero cost");
+      html().includes("35% left · meets 35% floor") && html().includes('class="charge-point"') &&
+      html().includes("Buy price unavailable") && !html().includes('class="price" vector-effect'),
+      "a reserve-only update preserves an isolated charge reading and leaves missing prices empty");
+    apply({reserve:{mode:"unified", status:"unavailable", charge_pct:null, next_deadline:"invalid",
+      projection:[{at:"invalid",charge_pct:0,buy:0}]}});
+    check(html().includes("Reserve forecast unavailable") && html().includes("Charge projection unavailable") &&
+      !html().includes("Charge 0%") && !html().includes("Mandatory deadline"),
+      "missing or malformed telemetry never yields a date or zero charge");
     apply({});
     check(!html().includes("Hot water reserve"), "older schedule sensors omit the reserve section");
     action("select");
@@ -979,8 +1002,9 @@ console.log("compact schedule layout and interaction");
       "compact diagnostic rows reserve no space until expanded");
     diag._expanded.add(id);
     diag.hass = diagHass;
-    check(diag.children[0].innerHTML.includes("Hot water reserve · Shadow mode"),
-      "diagnostic details show the same reserve facts");
+    check(diag.children[0].innerHTML.includes("Hot water reserve") &&
+      diag.children[0].innerHTML.includes("72h tank outlook"),
+      "diagnostic details show the same reserve facts and chart");
 
     const daily = {today_minutes:60,tomorrow_minutes:45,later_minutes:15,target_shortfall:0,minimum_shortfall:0};
     apply({daily_progress:daily});

@@ -184,34 +184,41 @@ has **no Home Assistant dependency** and is tested in isolation.
 MIT © Lucas Machado
 
 
-## Stored heat reserve (optional)
+## Stored heat planning (optional)
 
-In a load's reconfigure form, select the tank charge sensor from Load Need
-Predictor v0.16.0 or a compatible sensor. It must reference this load's target
-number. Use a scattered load with a controlled relay and a positive kW draw,
-without coexistence, start/deadline limits or minimum on/off times. Leave
-**Use reserve deadlines to control heating** off for a shadow trial. Review
-**Why?** and compare the schedule sensor's recorded `reserve_review` with
-actual comfort and element activity. Shadow mode never promotes itself.
-Clear the sensor and turn off the setting to remove the comparison.
+In **Settings → Devices & services → Load Scheduler**, reconfigure the load.
+Select the tank charge sensor from Load Need Predictor v0.17.0 or a compatible
+provider, then enable **Use stored energy to plan heating**. Use a scattered
+load with a relay and positive kW draw, without coexistence, start/deadline
+limits or minimum on/off times. Previous trial links stay disabled until
+explicitly enabled. The old comparison and its recorder attributes are retired.
 
-Only enable control after reviewing the comparison. Recovery can start now,
-even above the price cap. The planner uses actual remaining time for each
-deadline, preserving earlier quarters and applying the daily minimum on the same
-timeline. A forecast may require more time than the discretionary target.
-The scheduler uses the load's regular actuator, manual holds and relay safeguards.
-Unavailable, mismatched or older-than-five-minute forecasts fall back to ordinary
-scheduling. Missing prices can leave cost unknown. The existing price failsafe
-is retained, and urgent reserve demand can pull heating forward.
-A plan estimates energized time. The thermostat may stop drawing sooner.
-Stored heat and shower availability are estimates, not measured temperatures.
+| Setting | Default | Effect |
+|---|---|---|
+| Emergency | 20% | Start at or below this estimate even without tariffs |
+| Comfort | 30% | Strongly penalize projected deficits |
+| Preferred full charge | 100% | Allow cheap preheating up to this level |
+| Calibration | 7 days | Plan for a thermostat trip by this age of the last real anchor |
+| Horizon | 72 h | Use the available forecast up to this limit |
+| Planning cost per extra run | €0.05 | Discourage switching for small savings |
+| Predictor shower settings | 2 × 90 L at 40°C, 35% left | Set the preferred reserve in the predictor's load form |
 
-The version 1 `reserve_forecast` attribute uses an offset-aware `generated_at`,
-`target_entity`, `capacity_kwh`, `charge_pct`, `floor_pct`, `ready_pct`, `showers`,
-`shower_kwh`, `anchor_age_hours`, `quality` (normal or degraded), `away`, `urgent`,
-`requirements` and `losses`. Each series contains cumulative kWh from the
-snapshot by offset-aware `by` timestamps. A requirement includes projected
-losses and a reason of recovery, reserve or calibration. Urgent recovery pins
-heating from now. The planner never subtracts today's delivery from forecast
-energy a second time. The card's cost difference compares complete plans at
-the current snapshot. It is not a sum to accumulate over successive replans.
+**Why?** shows one plan, forecast quality, estimated charge, buy prices and
+heating periods. The buffer is a preference. Expensive hours can temporarily
+leave less than the desired number of showers. Charge estimates cannot
+guarantee water temperature. The tank thermostat may stop drawing early.
+
+The planner uses the current tank balance and expected losses. It counts
+delivered minutes against the daily minimum only. The runtime target remains
+available for fallback. Emergency, comfort, calibration and minimum service
+can override the price cap. Normal manual holds, boosts and relay protections
+still apply. If the tank data are stale, missing, mismatched or the household
+is away without a known return, ordinary scheduling resumes. With no prices,
+the existing outage failsafe applies and emergency recovery can start now.
+
+The version 2 `reserve_forecast` attribute includes offset-aware `generated_at`,
+`target_entity`, `capacity_kwh`, `charge_pct`, `floor_pct`, `showers`, `shower_kwh`,
+`anchor_age_hours`, `quality` (normal or degraded), `away`, nullable `occupied_at`
+and a `losses` series of cumulative kWh by offset-aware timestamps starting
+at zero. Snapshots expire after five minutes. The target number reports
+`reserve_mode: unified` when the planner owns recovery.

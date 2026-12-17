@@ -23,7 +23,7 @@ from homeassistant.config_entries import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
-from . import price_source
+from . import price_source, reserve
 from .const import (
     CONF_ALLOW_MID_SLOT_START,
     CONF_ALLOW_SOLAR,
@@ -307,6 +307,26 @@ def _load_schema(defaults: dict) -> vol.Schema:
             vol.Optional(
                 CONF_RESERVE_ACTIVE, default=defaults.get(CONF_RESERVE_ACTIVE, False)
             ): selector.BooleanSelector(),
+            **{
+                vol.Optional(
+                    key, default=defaults.get(key, getattr(reserve.Policy, key))
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=minimum,
+                        max=maximum,
+                        step=step,
+                        unit_of_measurement=unit,
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                )
+                for key, minimum, maximum, step, unit in (
+                    ("emergency_pct", 1, 99, 1, "%"),
+                    ("comfort_pct", 2, 100, 1, "%"),
+                    ("full_pct", 2, 100, 1, "%"),
+                    ("calibration_days", 1, 30, 1, "d"),
+                    ("split_cost", 0, 5, 0.01, "€"),
+                )
+            },
             vol.Optional(
                 CONF_FAILSAFE_START, description=suggest(CONF_FAILSAFE_START)
             ): selector.TimeSelector(),
@@ -501,6 +521,8 @@ class LoadSubentryFlowHandler(ConfigSubentryFlow):
     def _validate(self, data: dict) -> dict[str, str]:
         """Field errors for a load's settings (empty when valid)."""
         errors: dict[str, str] = {}
+        if not reserve.Policy.from_config(data).valid():
+            errors["comfort_pct"] = "invalid_policy"
         if data.get(CONF_RESERVE_ACTIVE) or data.get(CONF_RESERVE_ENTITY):
             if (
                 not data.get(CONF_RESERVE_ENTITY)

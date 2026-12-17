@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.25.0 — 2026-12-17
+
+- Replace the shadow comparison with one opt-in stored heat plan. Requires
+  Load Need Predictor v0.17.0 or a compatible version 2 forecast.
+- Schedule partial refills across multiple price troughs, with adjustable
+  emergency, comfort, full-charge, calibration and switching preferences.
+- Show a projected tank and price chart with heating periods in Why and
+  diagnostic details. Keep ordinary scheduling for unlinked loads and fallback.
+
 ## 0.24.0 — 2026-12-17
 
 - Compare stored-energy deadlines against the price-only plan in shadow mode.

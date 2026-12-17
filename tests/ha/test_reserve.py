@@ -1,4 +1,4 @@
-"""A linked forecast is advisory until an explicit, per-load opt-in."""
+"""One opt-in stored heat plan with price, feedback and service constraints."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -15,29 +15,27 @@ from custom_components.load_scheduler.const import DOMAIN, SUBENTRY_TYPE_LOAD
 
 def snapshot(now, target="number.target"):
     return {
-        "version": 1,
+        "version": 2,
         "generated_at": now.isoformat(),
         "target_entity": target,
         "capacity_kwh": 22,
         "floor_pct": 35,
-        "ready_pct": 67,
         "charge_pct": 41,
         "quality": "degraded",
         "showers": 2,
         "shower_kwh": 2.93,
         "anchor_age_hours": 108,
-        "urgent": True,
         "away": False,
-        "requirements": [
-            {"by": (now + timedelta(hours=2.5)).isoformat(), "reason": "recovery", "kwh": 6},
-            {"by": (now + timedelta(hours=11)).isoformat(), "reason": "calibration", "kwh": 15},
+        "occupied_at": None,
+        "losses": [
+            {"by": now.isoformat(), "kwh": 0},
+            {"by": (now + timedelta(hours=72)).isoformat(), "kwh": 20.64},
         ],
-        "losses": [{"by": (now + timedelta(hours=24)).isoformat(), "kwh": 8}],
     }
 
 
 @pytest.mark.parametrize("active", [False, True])
-async def test_real_and_shadow_are_isolated(hass, active):
+async def test_one_plan_only_when_enabled(hass, active):
     on = async_mock_service(hass, "homeassistant", "turn_on")
     async_mock_service(hass, "homeassistant", "turn_off")
     hass.states.async_set("switch.heater", "off")
@@ -62,7 +60,7 @@ async def test_real_and_shadow_are_isolated(hass, active):
     def attrs():
         return hass.states.get(sensor).attributes
 
-    assert attrs()["reserve"]["status"] == "unavailable"
+    assert attrs()["reserve"]["status"] == ("unavailable" if active else "disabled")
     baseline = attrs()["periods"]
     hub = entry.runtime_data
 
@@ -77,19 +75,24 @@ async def test_real_and_shadow_are_isolated(hass, active):
     await hub.async_refresh()
     await hass.async_block_till_done()
     info = attrs()["reserve"]
-    assert info["mode"] == ("active" if active else "shadow")
-    assert info["status"] == "ok"
+    assert "reserve_review" not in attrs()
+    if not active:
+        assert info["status"] == "disabled" and "projection" not in info
+        assert attrs()["periods"] == baseline
+        return
+    assert info["mode"] == "unified" and info["status"] == "ok"
     assert info["after_showers_pct"] == 14.4
-    assert info["baseline_shortfall_minutes"] == 300
-    assert info["extra_cost"] > 0
-    assert info["periods"] != []
-    assert bool(on) == active
-    assert (attrs()["periods"] == baseline) != active
-    assert attrs()["reserve_review"]["baseline_shortfall_minutes"] == 300
-    assert "periods" not in attrs()["reserve_review"]
-    publish(away=True, requirements=[], urgent=False)
+    assert info["projection"] and "periods" not in info
+    assert hass.states.get(target).attributes["reserve_mode"] == "unified"
+    assert not on
+    publish(charge_pct=19)
+    await hub.async_refresh()
+    await hass.async_block_till_done()
+    assert attrs()["reserve"]["status"] == "critical" and on
+    publish(away=True)
     await hub.async_refresh()
     assert attrs()["reserve"]["status"] == "away"
+    assert "reserve_mode" not in hass.states.get(target).attributes
     await hub.async_set_enabled(sid, False)
     assert attrs()["reserve"]["status"] == "disabled"
     await hub.async_boost(sid, 60)
@@ -99,37 +102,23 @@ async def test_real_and_shadow_are_isolated(hass, active):
 @pytest.mark.parametrize(
     "bad",
     [
-        {"version": 2},
+        {"version": 1},
         {"target_entity": "number.other"},
         {"generated_at": "2020-01-01T00:00:00Z"},
         {"generated_at": "2025-01-01"},
         {"charge_pct": float("nan")},
         {"capacity_kwh": 0},
-        {"requirements": [{"by": "bad", "kwh": 1}]},
+        {"losses": [{"by": "bad", "kwh": 1}] * 2},
         {"losses": []},
         {"showers": True},
-        {"urgent": "false"},
+        {"away": "false"},
         {"quality": "unknown"},
-        {"requirements": []},
+        {"occupied_at": "bad"},
     ],
 )
 def test_bad_forecast_never_applied(bad):
     now = datetime.now(UTC)
     assert reserve.parse({**snapshot(now), **bad}, "number.target", now) is None
-
-
-def test_recovery_no_tariffs_and_missed_deadline():
-    now = datetime.now(UTC)
-    data = snapshot(now)
-    data["requirements"][0]["by"] = (now - timedelta(minutes=1)).isoformat()
-    f = reserve.parse(data, "number.target", now)
-    params = engine.LoadParams(
-        engine.ScheduleMode.NON_SEQUENTIAL, 0, (now, now + timedelta(hours=48)), draw_kw=3
-    )
-    plan, info = reserve.evaluate(f, [], params, [], now)
-    assert plan[0].start == now and plan[0].minutes == 120
-    assert info["shortfall_minutes"] == 120 and info["extra_cost"] is None
-    assert info["status"] == "shortfall"
 
 
 @pytest.mark.parametrize(
@@ -141,6 +130,8 @@ def test_recovery_no_tariffs_and_missed_deadline():
         ({"draw_kw": 0}, False),
         ({"mode": "sequential"}, False),
         ({"coexist": True}, False),
+        ({"comfort_pct": 20}, False),
+        ({"full_pct": 25}, False),
     ],
 )
 async def test_config(hass, overrides, valid):
@@ -166,34 +157,112 @@ async def test_config(hass, overrides, valid):
     if valid:
         assert result["data"]["reserve_active"] == overrides.get("reserve_active", False)
     else:
-        assert result["errors"]["reserve_entity"] == "invalid_reserve"
+        assert (
+            result["errors"].get("comfort_pct") == "invalid_policy"
+            if "comfort_pct" in overrides or "full_pct" in overrides
+            else result["errors"]["reserve_entity"] == "invalid_reserve"
+        )
 
 
-def test_unpriced_recovery_is_only_counted_once():
-    now = datetime.now(UTC)
-    f = reserve.parse(snapshot(now), "number.target", now)
-    params = engine.LoadParams(
-        engine.ScheduleMode.NON_SEQUENTIAL, 0, (now, now + timedelta(hours=48)), draw_kw=3
+NOW = datetime(2026, 1, 1, 20, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+
+
+def solve(prices, *, charge=41, age=110, policy=None, boost=None, start=NOW, **options):
+    f = reserve.parse(
+        {**snapshot(start), "charge_pct": charge, "anchor_age_hours": age}, "number.target", start
     )
-    plan, info = reserve.evaluate(f, [], params, [], now)
-    assert sum(p.minutes for p in plan) == 300
-    assert plan[0].start == now and plan[0].minutes == 120
-    assert info["shortfall_minutes"] == 0
-    assert info["extra_cost"] is None
-    existing = [engine.Period(now, now + timedelta(hours=3))]
-    plan, info = reserve.evaluate(f, [], params, existing, now)
-    assert sum(p.minutes for p in plan) == 300
-    assert info["shortfall_minutes"] == 0
-
-
-def test_published_prices_do_not_displace_current_recovery_during_gap():
-    now = datetime.now(UTC)
-    f = reserve.parse(snapshot(now), "number.target", now)
+    slots = [
+        engine.Slot(NOW + i * HOUR, NOW + (i + 1) * HOUR, price)
+        for i, price in enumerate(prices)
+        if price is not None
+    ]
     params = engine.LoadParams(
-        engine.ScheduleMode.NON_SEQUENTIAL, 0, (now, now + timedelta(hours=48)), draw_kw=3
+        engine.ScheduleMode.NON_SEQUENTIAL, 360, (start, start + 72 * HOUR), draw_kw=3, **options
     )
-    slots = [engine.Slot(now + timedelta(hours=1), now + timedelta(hours=3), 0.25)]
-    plan, info = reserve.evaluate(f, slots, params, [], now)
-    assert plan[0].start == now
-    assert info["shortfall_minutes"] == 0
-    assert info["extra_cost"] is None
+    return reserve.evaluate(f, slots, params, policy or reserve.Policy(), start, boost)
+
+
+def test_two_price_troughs_and_one_balance():
+    prices = [0.35] * 6 + [0.12] * 4 + [0.32] * 16 + [0.07] * 7 + [0.28] * 39
+    plan, info = solve(prices)
+    assert plan[0].start == NOW + 6 * HOUR
+    assert 180 <= plan[0].minutes <= 240
+    assert plan[1].start >= NOW + 26 * HOUR
+    points = info["projection"]
+    assert points[0]["charge_pct"] == 41 and len(points) == 289
+    assert min(p["charge_pct"] for p in points) >= 30
+    assert max(p["charge_pct"] for p in points[:133]) == 100
+    assert info["ready_pct"] == 61.6
+    # Dropping below comfort starts only a small initial recovery.
+    plan, _ = solve(prices, charge=26)
+    assert plan[0].start == NOW and plan[0].minutes <= 90
+
+
+@pytest.mark.parametrize("prices", [[], [None, 0.1], [0.8]])
+def test_emergency_ignores_cap_and_missing_tariffs(prices):
+    plan, info = solve(prices, charge=19, cap=0.05)
+    assert plan[0].start == NOW and info["status"] == "critical"
+    assert (plan[0].avg_cost is None) == (not prices or prices[0] is None)
+
+
+def test_running_quarter_and_boost_are_counted_once():
+    prices = [0.6, 0.1, 0.1]
+    end = NOW + HOUR / 4
+    start = NOW + timedelta(minutes=13)
+    plan, _ = solve(prices, start=start, charge=90, running_minutes=13, finish_quarter_until=end)
+    assert plan[0].start == start and plan[0].end == end
+    plan, info = solve(prices, charge=90, boost=NOW + HOUR / 2)
+    assert plan[0].minutes == 30
+    assert info["projection"][2]["charge_pct"] == 96.2
+
+
+def test_daily_minimum_and_split_price():
+    prices = [0.21, 0.22, 0.21, 0.03]
+    args = dict(charge=80, min_service_minutes=120, min_service_by=NOW + 3 * HOUR, cap=0.01)
+    plan, _ = solve(prices, **args)
+    assert len(plan) == 1 and plan[0].minutes == 120 and plan[0].end <= NOW + 3 * HOUR
+    plan, _ = solve(prices, policy=reserve.Policy(split_cost=0), **args)
+    assert len(plan) == 2 and plan[0].start == NOW and plan[1].start == NOW + 2 * HOUR
+
+
+def test_overdue_anchor_and_saturation():
+    plan, info = solve([0.4, 0.4, 0.01, 0.01], charge=90, age=170)
+    assert plan[0].start == NOW and max(p["charge_pct"] for p in info["projection"]) == 100
+    assert plan[0].minutes <= 60
+
+
+def test_minimum_survives_thermostat_saturation():
+    plan, _ = solve(
+        [0.35, 0.3, 0.2, 0.1], charge=100, min_service_minutes=45, min_service_by=NOW + HOUR
+    )
+    assert plan[0].end <= NOW + HOUR and plan[0].minutes == 45
+
+
+def test_known_return_preheats_without_an_immediate_away_emergency():
+    data = {
+        **snapshot(NOW),
+        "charge_pct": 18,
+        "away": True,
+        "occupied_at": (NOW + 6 * HOUR).isoformat(),
+    }
+    f = reserve.parse(data, "number.target", NOW)
+    slots = [
+        engine.Slot(NOW + i * HOUR, NOW + (i + 1) * HOUR, 0.08 if i in (3, 4, 5) else 0.35)
+        for i in range(10)
+    ]
+    params = engine.LoadParams(
+        engine.ScheduleMode.NON_SEQUENTIAL, 0, (NOW, NOW + 10 * HOUR), draw_kw=3
+    )
+    plan, info = reserve.evaluate(f, slots, params, reserve.Policy(), NOW)
+    assert plan[0].start == NOW + 3 * HOUR and info["status"] == "ok"
+    assert info["projection"][24]["charge_pct"] >= 30
+
+
+def test_legacy_target_is_not_added_to_tank_demand():
+    plan, info = solve([0.3] * 6, charge=90)
+    assert not plan and info["status"] == "ok"
+    # Reduced preferred ceiling still allows the independent calibration.
+    plan, info = solve([0.3] * 6, charge=90, age=166, policy=reserve.Policy(full_pct=80))
+    assert plan[0].end <= NOW + 2 * HOUR
+    assert max(p["charge_pct"] for p in info["projection"]) == 100

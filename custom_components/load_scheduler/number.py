@@ -67,6 +67,13 @@ class LoadTargetNumber(LoadSchedulerEntity, NumberEntity):
             self._attr_native_step = TARGET_STEP
 
     @property
+    def extra_state_attributes(self):
+        plan = self._plan
+        if plan and plan.reserve and plan.reserve.get("projection"):
+            return {"reserve_mode": "unified"}
+        return {}
+
+    @property
     def native_value(self) -> float:
         minutes = self.coordinator.runtime_for(self._subentry_id).target_minutes
         if self._kwh:

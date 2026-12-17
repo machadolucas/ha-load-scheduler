@@ -248,3 +248,24 @@ solar entity ─┘ solar_source + baseline → excess ───┤
 
 See [scheduling-algorithms](../custom_components/load_scheduler/engine.py) (the
 engine docstrings) and the per-module docstrings for details.
+
+## Stored energy
+
+A validated v2 tank forecast replaces the remaining runtime input for that
+load. The coordinator runs one search in the executor. `reserve.py` evaluates
+successive quarters using effective prices after higher priority solar claims.
+Paths retain exact kWh, daily minutes owed, last relay state, calibration and
+a selection bitmask. Grouping by half-quarter energy bins bounds the search.
+Each transition subtracts predicted losses and caps charge at tank capacity.
+Scheduled time already delivered is reflected in the tank reading.
+
+The objective combines energy cost, a configured cost per start and the time
+spent below comfort (€1 per missing kWh-hour) or the preferred shower buffer
+(€0.009 per missing kWh-hour). These weights affect selection only. The
+reported cost uses actual tariffs. Daily minimum and calibration deficits carry
+much larger penalties. Emergency recovery, manual boosts and completion of
+a running quarter are forced. Calibration includes a two-minute allowance for
+thermostat confirmation and only a real observation resets anchor age.
+At the horizon, remaining useful heat is valued at the lower quartile of
+forecast prices, discounted by 25% above the buffer. This avoids treating
+future heat as worthless when the forecast ends.

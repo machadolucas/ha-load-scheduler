@@ -621,8 +621,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         # An explicit delivered sensor reaching the target should stop the run
         # now, not at the next 5-minute tick (the refresh is debounced).
         for subentry in self.config_entry.subentries.values():
-            # A shadow observation must not even change the cadence at which
-            # we replan the real loads. Only active links add a listener.
+            # Replan on updated tank losses, including draws between price ticks.
             if subentry.data.get(CONF_RESERVE_ACTIVE) is True and (
                 sensor := subentry.data.get(CONF_RESERVE_ENTITY)
             ):
@@ -1228,15 +1227,17 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 )
         residual[:] = remaining
 
-    def _plan_reserve(self, sid, cfg, plan, slots, params, periods, now, boost_until):
-        """Only an explicitly armed, correctly linked load can replace its plan."""
-        mode = "active" if cfg.reserve_active else "shadow"
-        plan.reserve = {"mode": mode, "status": "unavailable"}
-        if not plan.enabled:
+    def _linked_forecast(self, sid, cfg, plan, now):
+        """Check consent and the target link before selecting a planning input."""
+        if not cfg.reserve_entity:
+            return None
+        plan.reserve = {"mode": "unified", "status": "unavailable"}
+        if not plan.enabled or not cfg.reserve_active:
             plan.reserve["status"] = "disabled"
-            return periods
+            return None
         if (
-            not cfg.draw_kw
+            not cfg.policy.valid()
+            or not cfg.draw_kw
             or cfg.draw_kw <= 0
             or not math.isfinite(cfg.draw_kw)
             or not cfg.controlled_entity
@@ -1248,41 +1249,20 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             or cfg.deadline
         ):
             plan.reserve["status"] = "unsupported"
-            return periods
+            return None
         state = self.hass.states.get(cfg.reserve_entity)
         if not state or not _usable(state.state) or state.attributes.get("restored"):
-            return periods
+            return None
         target = er.async_get(self.hass).async_get_entity_id("number", DOMAIN, f"{sid}_target")
         forecast = reserve.parse(state.attributes.get("reserve_forecast"), target, now)
         if forecast is None:
-            return periods
-        if forecast.away and not forecast.requirements:
+            return None
+        if forecast.away and (
+            forecast.occupied is None or forecast.occupied > forecast.losses[-1][0]
+        ):
             plan.reserve["status"] = "away"
-            return periods
-        if params is None:
-            params = build_load_params(
-                cfg,
-                dt_util.as_local(now),
-                plan.target_minutes,
-                delivered_minutes=plan.delivered_minutes,
-                draw_kw=cfg.draw_kw,
-            )
-        candidate, info = reserve.evaluate(
-            forecast,
-            slots,
-            params,
-            periods,
-            now,
-            boost_until if boost_until and boost_until > now else None,
-        )
-        plan.reserve.update(info)
-        if not cfg.reserve_active or candidate is periods:
-            return periods
-        if any(p.start <= now < p.end for p in candidate):
-            plan.error = None
-        if slots:
-            plan.quarter_end = engine.active_quarter_end(slots, candidate, now)
-        return candidate
+            return None
+        return forecast
 
     async def _async_update_data(self) -> dict[str, LoadPlan]:
         """Recompute every load's plan, allocating solar excess by priority."""
@@ -1354,6 +1334,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             periods: list[Period] = []
             slots = base_slots
             params = None
+            forecast = self._linked_forecast(subentry_id, cfg, plan, now_utc)
             rat: PlanRationale | None = None
             if not rt.enabled:
                 rat = rationale.state_only(cfg.mode, rationale.SKIP_DISABLED, solar_enabled=solar)
@@ -1415,12 +1396,23 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     if solar and residual
                     else base_slots
                 )
-                if multi_run:
-                    # Multi-day, multi-cycle searches can exceed the event loop's
-                    # slow callback budget. Only send pure values to the worker.
-                    periods = await self.hass.async_add_executor_job(
-                        engine.compute_plan, slots, params
-                    )
+                if multi_run or forecast:
+                    # Keep time-expanded searches off the event loop.
+                    if forecast:
+                        periods, info = await self.hass.async_add_executor_job(
+                            reserve.evaluate,
+                            forecast,
+                            slots,
+                            params,
+                            cfg.policy,
+                            now_utc,
+                            rt.boost_until,
+                        )
+                        plan.reserve.update(info)
+                    else:
+                        periods = await self.hass.async_add_executor_job(
+                            engine.compute_plan, slots, params
+                        )
                     if subentry_id not in self.config_entry.subentries:
                         continue
                     if not rt.enabled:
@@ -1430,7 +1422,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     periods = engine.compute_plan(slots, params)
                 if (
                     cfg.mode is engine.ScheduleMode.NON_SEQUENTIAL
-                    and (rt.target_minutes > 0 or cfg.min_service_minutes > 0)
+                    and (forecast or rt.target_minutes > 0 or cfg.min_service_minutes > 0)
                     and not cfg.min_run_minutes
                     and not cfg.min_off_minutes
                 ):
@@ -1446,12 +1438,21 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 rat = rationale.state_only(
                     cfg.mode, rationale.SKIP_NO_PRICE_DATA, solar_enabled=solar
                 )
-            if cfg.reserve_entity:
-                periods = self._plan_reserve(
-                    subentry_id, cfg, plan, slots, params, periods, now_utc, rt.boost_until
+            if (
+                forecast
+                and not slots
+                and forecast.occupied_at(now_utc)
+                and forecast.charge <= cfg.policy.emergency_pct
+            ):
+                # The fixed outage failsafe stays intact. Only emergency heat
+                # can start without a quote, including during startup grace.
+                params = build_load_params(
+                    cfg, now, rt.target_minutes, delivered_minutes=delivered, draw_kw=cfg.draw_kw
                 )
-                if cfg.reserve_active and params and slots:
-                    rat = rationale.explain(slots, params, periods, now=now)
+                emergency, info = reserve.evaluate(forecast, [], params, cfg.policy, now_utc)
+                plan.reserve.update(info)
+                periods = engine.merge_periods([*periods, *emergency])
+                plan.error = None
             # A manual boost overrides both the price plan and the enable switch.
             if rt.boost_until and now_utc < rt.boost_until:
                 periods = self._boost_periods(
