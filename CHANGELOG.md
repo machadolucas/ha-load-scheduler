@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.24.0 — 2026-12-17
+
+- Compare stored-energy deadlines against the price-only plan in shadow mode.
+  Selecting a forecast leaves relay decisions unchanged until explicitly enabled.
+- Active reserve scheduling protects cumulative heating deadlines across midnight,
+  prioritizes urgent recovery and exposes missing service time and estimated cost.
+- The load details show the estimated shower reserve and forecast quality.
+
 ## 0.23.0 — 2026-12-15
 
 - Running loads finish the selected 15-minute interval when a routine

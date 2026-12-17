@@ -930,6 +930,58 @@ console.log("compact schedule layout and interaction");
     check(html().includes("Requested off") && html().includes("31 c/kWh") && html().includes("24 c/kWh") &&
       html().includes("22 c/kWh") && html().includes("Above cap now") && html().includes("25m left"),
       "Why separates current buy, solar-adjusted effective price, cap and remaining minimum");
+    const reserve = {
+      mode:"shadow", status:"shortfall", charge_pct:61.5, ready_pct:80, floor_pct:30, showers:2,
+      after_showers_pct:20, projected_low_pct:45, next_deadline:"2026-04-05T19:00:00Z",
+      reason:"recovery", extra_cost:0, anchor_age_hours:36, quality:"degraded", shortfall_minutes:25,
+      periods:[{ start:"2026-04-05T18:00:00Z", end:"2026-04-05T18:45:00Z" }],
+    };
+    action("why");
+    apply({reserve});
+    check(!html().includes("Hot water reserve"), "reserve uses no space when Why is closed");
+    action("why");
+    check(html().includes("Hot water reserve · Shadow mode") &&
+      html().includes("Simulated reserve heating · Sun 18:00 to 18:45") &&
+      html().includes("Simulated deadline Sun 19:00 · Tank recovery") &&
+      html().includes("Planned runs") && html().includes("22:00") && !html().includes("Planned reserve heating"),
+      "shadow hours and deadline are hypothetical, while the actual plan retains its separate time");
+    check(html().includes("Charge 61.5% · 80% needed") &&
+      html().includes("After 2 showers, 20% left · below 30% floor") &&
+      html().includes("Simulated low before heating 45%") &&
+      html().includes("Simulated extra cost €0.00") &&
+      html().includes("Projected hot water shortfall · 25m of heating missing") &&
+      html().includes("Reduced confidence in tank estimate · Last tank calibration 36h ago"),
+      "reserve explains required charge, post-shower floor, projected low, zero cost, shortfall and calibration quality");
+    apply({reserve:{...reserve, mode:"active", status:"critical", shortfall_minutes:0,
+      after_showers_pct:30, reason:"calibration", extra_cost:null}});
+    check(html().includes("Critical tank reserve") && html().includes("Mandatory deadline Sun 19:00 · Tank calibration") &&
+      html().includes("Planned reserve heating · Sun 18:00 to 18:45") &&
+      html().includes("30% left · meets 30% floor") && !html().includes("Simulated reserve heating"),
+      "a reserve-only update refreshes Why and distinguishes the active plan");
+    apply({reserve:{mode:"shadow", status:"unavailable", charge_pct:null, next_deadline:"invalid"}});
+    check(html().includes("Reserve forecast unavailable") && !html().includes("Charge 0%") &&
+      !html().includes("Simulated deadline") && !html().includes("Simulated extra cost"),
+      "missing or malformed telemetry never yields a date, zero charge or zero cost");
+    apply({});
+    check(!html().includes("Hot water reserve"), "older schedule sensors omit the reserve section");
+    action("select");
+    apply({reserve});
+    check(!html().includes("Hot water reserve"), "the closed tile adds no reserve content");
+    action("select");
+    action("why");
+
+    const diag = new (registry.get("load-scheduler-diagnostic-card"))();
+    diag.isConnected = false;
+    diag.setConfig({entities:[id], compact:true});
+    const diagHass = withState(h,id,{state:period.start, attributes:{...common,reserve}});
+    diag.hass = diagHass;
+    check(!diag.children[0].innerHTML.includes("Hot water reserve"),
+      "compact diagnostic rows reserve no space until expanded");
+    diag._expanded.add(id);
+    diag.hass = diagHass;
+    check(diag.children[0].innerHTML.includes("Hot water reserve · Shadow mode"),
+      "diagnostic details show the same reserve facts");
+
     const daily = {today_minutes:60,tomorrow_minutes:45,later_minutes:15,target_shortfall:0,minimum_shortfall:0};
     apply({daily_progress:daily});
     check(html().includes("Today 1h · Tomorrow 45m · Later 15m · 2h total") &&

@@ -163,6 +163,9 @@ class LoadParams:
     # The coordinator can subdivide tariff slots for valuation. Such cuts are
     # not start boundaries unless mid-slot starts are enabled.
     allowed_starts: frozenset[datetime] | None = None
+    # Additional minutes from the live snapshot, cumulative across local midnight.
+    service_deadlines: tuple[tuple[datetime, float], ...] = ()
+    force_until: datetime | None = None
 
 
 def effective_cost(slot: Slot, draw_kw: float | None, solar_enabled: bool) -> float:
@@ -323,6 +326,8 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
     ``_plan_runs``).
     """
     target = max(params.target_minutes, params.min_service_minutes)
+    if params.service_deadlines:
+        target = max(target, max(m for _, m in params.service_deadlines))
     whole_runs = params.min_run_minutes > 0 or params.min_off_minutes > 0
     # A running scattered load still finishes its quarter (below), so a met
     # target is no early exit for it.
@@ -333,7 +338,12 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         and params.finish_quarter_until is not None
         and w_start < params.finish_quarter_until
     )
-    if target <= 0 and _mandatory_minutes(params) <= _EPS and not finishing:
+    if (
+        target <= 0
+        and _mandatory_minutes(params) <= _EPS
+        and not finishing
+        and not params.force_until
+    ):
         return []
     guaranteed = params.min_service_minutes
     candidates = _window_slots(slots, params.window)
@@ -366,7 +376,10 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         s
         for s in candidates
         if s.minutes >= QUANTUM_MINUTES - _EPS
-        or (s.start == w_start and (running or s.minutes >= fresh_start_min - _EPS))
+        or (
+            s.start == w_start
+            and (running or params.force_until or s.minutes >= fresh_start_min - _EPS)
+        )
         or (s.start != w_start and s.minutes >= TAIL_DEADBAND_MINUTES - _EPS)
     ]
     pool = [
@@ -388,7 +401,8 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
     def take(i: int) -> None:
         """Buy pool entry ``i``, crediting the clipped quarter in progress whole.
 
-        Its elapsed part is either delivered already (a running load) or within
+        Reserve deadlines always count actual future minutes. Otherwise,
+        its elapsed part is either delivered already (a running load) or within
         the dead-band (a fresh start, see ``fresh_start_min``); counting only
         the minutes left bought one more quarter for the few minutes short.
         """
@@ -396,7 +410,11 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
         cost, start, end, source = pool[i]
         taken.add(i)
         picks.append(_Pick(start=start, end=end, cost=cost, source=source))
-        acc += QUANTUM_MINUTES if start == w_start else (end - start).total_seconds() / 60.0
+        acc += (
+            QUANTUM_MINUTES
+            if start == w_start and not params.service_deadlines
+            else (end - start).total_seconds() / 60.0
+        )
 
     # Reserve the running quarter before ranking the rest. Delivery can
     # reduce the number of quarters needed and otherwise displace this
@@ -415,6 +433,49 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
     floor_need = guaranteed if guaranteed >= TAIL_DEADBAND_MINUTES - _EPS else 0.0
     if target < TAIL_DEADBAND_MINUTES - _EPS:
         target = floor_need
+
+    if params.force_until:
+        for i, (_, start, _, _) in enumerate(pool):
+            if start < params.force_until and i not in taken:
+                take(i)
+
+    if params.service_deadlines:
+        # Nested prefixes: a quarter bought for an earlier deadline also
+        # satisfies every later one. Only the time *before* each deadline
+        # counts. The daily floor competes on the same ledger.
+        deadlines = list(params.service_deadlines)
+        if floor_need and params.min_service_by:
+            deadlines.append((params.min_service_by, floor_need))
+        edges = {t for p in picks for t in (p.start, p.end)}
+        for deadline, required in sorted(deadlines):
+            need = required - sum(
+                max(0.0, (min(p.end, deadline) - p.start).total_seconds() / 60) for p in picks
+            )
+            if need <= _EPS:
+                continue
+            eligible = [
+                i for i, (_, start, _, _) in enumerate(pool) if i not in taken and start < deadline
+            ]
+            # Price ties favour extending a run. Avoid a clipped tail when
+            # a complete quarter alone can meet the remaining requirement.
+            while need > _EPS and eligible:
+
+                def rank(i, remaining=need, deadline=deadline):
+                    cost, start, end, _ = pool[i]
+                    short = (min(end, deadline) - start).total_seconds() / 60
+                    return (
+                        short + _EPS < min(remaining, QUANTUM_MINUTES),
+                        round(cost, 5),
+                        start not in edges and end not in edges,
+                        start,
+                    )
+
+                i = min(eligible, key=rank)
+                eligible.remove(i)
+                take(i)
+                _, start, end, _ = pool[i]
+                edges.update((start, end))
+                need -= (min(end, deadline) - start).total_seconds() / 60
 
     # Pass 1: the cap-exempt guarantee, same-day quarters first, then anywhere.
     # Whole quarters, so the exemption overshoots the floor by less than one

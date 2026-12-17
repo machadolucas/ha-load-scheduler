@@ -714,6 +714,91 @@ function priceReason(a, sym) {
   return lines.map(line => `<div>${line}</div>`).join("");
 }
 
+const RESERVE_STATUS = {
+  shortfall: "Projected hot water shortfall",
+  critical: "Critical tank reserve",
+  unavailable: "Reserve forecast unavailable",
+  away: "Reserve paused in away mode",
+  disabled: "Reserve planning disabled",
+  unsupported: "Reserve planning unavailable for this load",
+};
+const RESERVE_REASON = {
+  recovery: "Tank recovery",
+  calibration: "Tank calibration",
+  reserve: "Shower reserve",
+};
+const RESERVE_CSS = `
+  .reserve { margin-top:6px; border-top:1px solid var(--divider-color,#8884);
+    padding-top:6px; color:var(--secondary-text-color); line-height:1.45; }
+  .reserve strong { color:var(--primary-text-color); font-weight:600; }
+  .reserve .reserve-warning { color:var(--warning-color,#ec9400); font-weight:600; }
+`;
+
+function reserveHtml(hass, r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return "";
+  const shadow = r.mode === "shadow";
+  const title = shadow ? "Hot water reserve · Shadow mode" : "Hot water reserve";
+  const lines = [];
+  if (Object.hasOwn(RESERVE_STATUS, r.status)) {
+    const warning = ["shortfall", "critical", "unavailable"].includes(r.status);
+    const missing = r.shortfall_minutes;
+    const shortfall = Number.isFinite(missing) && missing > 0 ? ` · ${fmtDuration(Math.ceil(missing))} of heating missing` : "";
+    lines.push(`<div${warning ? ' class="reserve-warning"' : ""}>${RESERVE_STATUS[r.status]}${shortfall}</div>`);
+  }
+
+  const pct = n => Number.isFinite(n) ? `${Math.round(n * 10) / 10}%` : "";
+  const charge = pct(r.charge_pct);
+  const ready = pct(r.ready_pct);
+  const floor = pct(r.floor_pct);
+  if (charge || ready) {
+    const parts = [charge && `Charge ${charge}`, ready && `${ready} needed`].filter(Boolean);
+    lines.push(`<div>${parts.join(" · ")}</div>`);
+  } else if (["ok", "shortfall", "critical"].includes(r.status)) {
+    lines.push("<div>Tank charge and required charge unavailable</div>");
+  }
+  const after = pct(r.after_showers_pct);
+  if (after) {
+    const showers = Number.isInteger(r.showers) && r.showers >= 0
+      ? `${r.showers} shower${r.showers === 1 ? "" : "s"}` : "showers";
+    const comparison = floor && (r.after_showers_pct < r.floor_pct ? ` · below ${floor} floor` : ` · meets ${floor} floor`);
+    lines.push(`<div>After ${showers}, ${after} left${comparison}</div>`);
+  } else if (floor) {
+    lines.push(`<div>Reserve floor ${floor}</div>`);
+  }
+  const low = pct(r.projected_low_pct);
+  if (low) {
+    lines.push(`<div>${shadow ? "Simulated low before heating" : "Projected low before heating"} ${low}</div>`);
+  }
+
+  const dateTime = time => `${cardFormat(hass, time, "day")} ${cardClock(hass, time)}`;
+  const deadline = Date.parse(r.next_deadline);
+  if (Number.isFinite(deadline)) {
+    const reason = Object.hasOwn(RESERVE_REASON, r.reason) ? ` · ${RESERVE_REASON[r.reason]}` : "";
+    lines.push(`<div>${shadow ? "Simulated deadline" : "Mandatory deadline"} ${esc(dateTime(deadline))}${reason}</div>`);
+  }
+  const next = Array.isArray(r.periods) ? r.periods
+    .map(p => ({ start: Date.parse(p?.start), end: Date.parse(p?.end) }))
+    .filter(p => p.start < p.end && p.end > Date.now())
+    .sort((a, b) => a.start - b.start)[0] : null;
+  if (next) {
+    const sameDay = cardFormat(hass, next.start, "date") === cardFormat(hass, next.end, "date");
+    const start = next.start <= Date.now() ? (shadow ? "would be running now" : "scheduled now") : dateTime(next.start);
+    const end = sameDay ? cardClock(hass, next.end) : dateTime(next.end);
+    lines.push(`<div>${shadow ? "Simulated reserve heating" : "Planned reserve heating"} · ${esc(start)} to ${esc(end)}</div>`);
+  }
+  if (Number.isFinite(r.extra_cost)) {
+    lines.push(`<div>${shadow ? "Simulated extra cost" : "Estimated extra cost"} €${r.extra_cost.toFixed(2)}</div>`);
+  }
+  const age = Number.isFinite(r.anchor_age_hours) && r.anchor_age_hours >= 0
+    ? `Last tank calibration ${fmtDuration(r.anchor_age_hours * 60)} ago` : "";
+  if (r.quality === "degraded") {
+    lines.push(`<div class="reserve-warning">Reduced confidence in tank estimate${age ? ` · ${age}` : " · calibration age unavailable"}</div>`);
+  } else if (age) {
+    lines.push(`<div>${age}</div>`);
+  }
+  return `<section class="reserve"><strong>${title}</strong>${lines.join("") || "<div>Reserve details unavailable</div>"}</section>`;
+}
+
 // A requested state is never evidence of a relay response or of heating.
 function currentSummary(a, upcoming, advisory) {
   const next = upcoming.find(p => Date.parse(p.start) > Date.now());
@@ -1131,7 +1216,7 @@ class LoadSchedulerCard extends HTMLElement {
       if (this._whyOpen) {
         const facts = [decisionLabel(a), decisionFacts(a)].filter(Boolean).join(" · ");
         const decision = facts && !relayWarning(a) ? `<div><strong>${esc(facts)}</strong></div>` : "";
-        reason = `<div class="reason">${decision}<div>${rationaleText(a, sym)}</div>${priceReason(a, sym)}</div>`;
+        reason = `<div class="reason">${decision}<div>${rationaleText(a, sym)}</div>${priceReason(a, sym)}${reserveHtml(this._hass, a.reserve)}</div>`;
       }
       plan = this._plan(a, periods, sym, advisory);
       if (!advisory) boost = this._boostHtml(item, a);
@@ -1576,7 +1661,7 @@ class LoadSchedulerCard extends HTMLElement {
           a.current_buy_price,
           a.current_effective_price,
           a.enabled, a.status, a.solar_enabled,
-          it.entity === this._selected ? JSON.stringify([a.rationale, c]) : "",
+          it.entity === this._selected ? JSON.stringify([a.rationale, c, this._whyOpen ? a.reserve : null]) : "",
           a.running,
           a.friendly_name,
           a.target_minutes,
@@ -1660,7 +1745,7 @@ class LoadSchedulerCard extends HTMLElement {
     const offset = this._historyOpen ? this._root.querySelector?.(".history-log")?.scrollTop : 0;
     this._restoringFocus = true;
     try {
-      renderWithBoostFocus(this._root, `<style>${CARD_CSS}${BOOST_CSS}${HISTORY_CSS}</style>${title}${grid}${this._detail()}`);
+      renderWithBoostFocus(this._root, `<style>${CARD_CSS}${BOOST_CSS}${HISTORY_CSS}${RESERVE_CSS}</style>${title}${grid}${this._detail()}`);
       if (offset) {
         const log = this._root.querySelector(".history-log");
         if (log) log.scrollTop = offset;
@@ -2006,7 +2091,8 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
       [...this._expanded].sort().join("|"),
       Math.floor(Date.now() / 60000),
       this._boostUI?.revision,
-      hass.config && hass.config.currency,
+      hass.config?.currency, hass.config?.time_zone,
+      hass.locale?.time_format, hass.locale?.time_zone, hass.locale?.language,
     ];
     for (const it of this._entities()) {
       parts.push(it.entity, it.name, hass.states[it.entity]);
@@ -2053,7 +2139,7 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
   }
 
   _sections(entityId, a, sym) {
-    let html = "";
+    let html = reserveHtml(this._hass, a.reserve);
     if (this._opt("show_targets", true)) {
       html += `<div class="sec"><div class="lbl">Targets</div>${targetsHtml(a, sym)}</div>`;
     }
@@ -2212,7 +2298,7 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
     const body = entities.length
       ? entities.map((e, i) => this._panel(e, sym, i === 0)).join("")
       : `<div class="hint">No Load Scheduler schedule sensors found — pick them in the card editor.</div>`;
-    renderWithBoostFocus(this._card, `<style>${DIAG_CSS}${BOOST_CSS}</style>${title}${body}`);
+    renderWithBoostFocus(this._card, `<style>${DIAG_CSS}${BOOST_CSS}${RESERVE_CSS}</style>${title}${body}`);
     boostControls(this).afterRender();
   }
 }

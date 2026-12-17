@@ -33,6 +33,8 @@ from .const import (
     CONF_NAME,
     CONF_PRICE_CAP,
     CONF_PRIORITY,
+    CONF_RESERVE_ACTIVE,
+    CONF_RESERVE_ENTITY,
     CONF_RUNS_PER_DAY,
     CONF_TARGET_MINUTES,
     CONF_TARGET_TYPE,
@@ -92,6 +94,8 @@ class LoadConfig:
     delivered_entity: str | None
     keep_on_price: float | None = None
     allow_mid_slot_start: bool = False
+    reserve_entity: str | None = None
+    reserve_active: bool = False
 
     @classmethod
     def from_subentry(cls, data: Mapping) -> LoadConfig:
@@ -99,6 +103,8 @@ class LoadConfig:
         cap = data.get(CONF_PRICE_CAP)
         return cls(
             name=data[CONF_NAME],
+            reserve_entity=data.get(CONF_RESERVE_ENTITY),
+            reserve_active=data.get(CONF_RESERVE_ACTIVE) is True,
             mode=ScheduleMode(data.get(CONF_MODE, MODE_NON_SEQUENTIAL)),
             target_minutes=float(data.get(CONF_TARGET_MINUTES, DEFAULT_TARGET_MINUTES)),
             earliest=_parse_time(data.get(CONF_EARLIEST)),

@@ -56,6 +56,8 @@ from .const import (
     CONF_PREDICTED_NET_ENERGY_ENTITY,
     CONF_PRICE_CAP,
     CONF_PRIORITY,
+    CONF_RESERVE_ACTIVE,
+    CONF_RESERVE_ENTITY,
     CONF_RUNS_PER_DAY,
     CONF_SELL_PRICE_ENTITY,
     CONF_SELL_THRESHOLD,
@@ -301,6 +303,10 @@ def _load_schema(defaults: dict) -> vol.Schema:
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain=["switch", "input_boolean"])
             ),
+            vol.Optional(CONF_RESERVE_ENTITY, description=suggest(CONF_RESERVE_ENTITY)): _SENSOR,
+            vol.Optional(
+                CONF_RESERVE_ACTIVE, default=defaults.get(CONF_RESERVE_ACTIVE, False)
+            ): selector.BooleanSelector(),
             vol.Optional(
                 CONF_FAILSAFE_START, description=suggest(CONF_FAILSAFE_START)
             ): selector.TimeSelector(),
@@ -495,6 +501,25 @@ class LoadSubentryFlowHandler(ConfigSubentryFlow):
     def _validate(self, data: dict) -> dict[str, str]:
         """Field errors for a load's settings (empty when valid)."""
         errors: dict[str, str] = {}
+        if data.get(CONF_RESERVE_ACTIVE) or data.get(CONF_RESERVE_ENTITY):
+            if (
+                not data.get(CONF_RESERVE_ENTITY)
+                or data.get(CONF_MODE, MODE_NON_SEQUENTIAL) != MODE_NON_SEQUENTIAL
+                or not data.get(CONF_CONTROLLED_ENTITY)
+                or (data.get(CONF_DRAW_KW) or 0) < 0.001
+                or not isfinite(data[CONF_DRAW_KW])
+                or any(
+                    data.get(k)
+                    for k in (
+                        CONF_MIN_RUN,
+                        CONF_MIN_OFF,
+                        CONF_EARLIEST,
+                        CONF_DEADLINE,
+                        CONF_COEXIST,
+                    )
+                )
+            ):
+                errors[CONF_RESERVE_ENTITY] = "invalid_reserve"
         keep_on_price = data.get(CONF_KEEP_ON_PRICE)
         if keep_on_price is not None and not isfinite(keep_on_price):
             errors[CONF_KEEP_ON_PRICE] = "invalid_keep_on_price"

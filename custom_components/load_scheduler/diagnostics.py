@@ -62,6 +62,7 @@ async def async_get_config_entry_diagnostics(
             if plan is None
             else {
                 "error": plan.error,
+                "reserve": plan.reserve,
                 "delivered_minutes": plan.delivered_minutes,
                 "delivery_source": plan.delivery_source,
                 "delivery_provisional": plan.delivery_provisional,

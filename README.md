@@ -182,3 +182,36 @@ has **no Home Assistant dependency** and is tested in isolation.
 ## License
 
 MIT © Lucas Machado
+
+
+## Stored heat reserve (optional)
+
+In a load's reconfigure form, select the tank charge sensor from Load Need
+Predictor v0.16.0 or a compatible sensor. It must reference this load's target
+number. Use a scattered load with a controlled relay and a positive kW draw,
+without coexistence, start/deadline limits or minimum on/off times. Leave
+**Use reserve deadlines to control heating** off for a shadow trial. Review
+**Why?** and compare the schedule sensor's recorded `reserve_review` with
+actual comfort and element activity. Shadow mode never promotes itself.
+Clear the sensor and turn off the setting to remove the comparison.
+
+Only enable control after reviewing the comparison. Recovery can start now,
+even above the price cap. The planner uses actual remaining time for each
+deadline, preserving earlier quarters and applying the daily minimum on the same
+timeline. A forecast may require more time than the discretionary target.
+The scheduler uses the load's regular actuator, manual holds and relay safeguards.
+Unavailable, mismatched or older-than-five-minute forecasts fall back to ordinary
+scheduling. Missing prices can leave cost unknown. The existing price failsafe
+is retained, and urgent reserve demand can pull heating forward.
+A plan estimates energized time. The thermostat may stop drawing sooner.
+Stored heat and shower availability are estimates, not measured temperatures.
+
+The version 1 `reserve_forecast` attribute uses an offset-aware `generated_at`,
+`target_entity`, `capacity_kwh`, `charge_pct`, `floor_pct`, `ready_pct`, `showers`,
+`shower_kwh`, `anchor_age_hours`, `quality` (normal or degraded), `away`, `urgent`,
+`requirements` and `losses`. Each series contains cumulative kWh from the
+snapshot by offset-aware `by` timestamps. A requirement includes projected
+losses and a reason of recovery, reserve or calibration. Urgent recovery pins
+heating from now. The planner never subtracts today's delivery from forecast
+energy a second time. The card's cost difference compares complete plans at
+the current snapshot. It is not a sum to accumulate over successive replans.

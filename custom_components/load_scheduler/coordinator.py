@@ -37,7 +37,7 @@ from homeassistant.util import dt as dt_util
 
 from . import baseline as baseline_mod
 from . import boost as boost_mod
-from . import competing, engine, price_source, rationale, solar_source
+from . import competing, engine, price_source, rationale, reserve, solar_source
 from .const import (
     CONF_BASELINE_ENTITY,
     CONF_BUY_PRICE_ENTITY,
@@ -46,6 +46,8 @@ from .const import (
     CONF_DELIVERED_ENTITY,
     CONF_FORECAST_PRICE_ENTITY,
     CONF_FORECAST_PRICE_MARGIN,
+    CONF_RESERVE_ACTIVE,
+    CONF_RESERVE_ENTITY,
     CONF_SELL_PRICE_ENTITY,
     CONF_SOLAR_FORECAST_ENTITY,
     CONF_TARGET_REVISION,
@@ -210,6 +212,7 @@ class LoadPlan:
     # Retained from the last confirmed ON during a telemetry gap. Only
     # continue it if the relay comes back ON, never start it on that basis.
     awaiting_relay: bool = False
+    reserve: dict | None = None
     daily_progress: dict[str, float | None] = field(default_factory=dict)
 
     def active_period(self, when: datetime) -> Period | None:
@@ -618,6 +621,12 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         # An explicit delivered sensor reaching the target should stop the run
         # now, not at the next 5-minute tick (the refresh is debounced).
         for subentry in self.config_entry.subentries.values():
+            # A shadow observation must not even change the cadence at which
+            # we replan the real loads. Only active links add a listener.
+            if subentry.data.get(CONF_RESERVE_ACTIVE) is True and (
+                sensor := subentry.data.get(CONF_RESERVE_ENTITY)
+            ):
+                watched.append(sensor)
             if delivered := subentry.data.get(CONF_DELIVERED_ENTITY):
                 watched.append(delivered)
         self.config_entry.async_on_unload(
@@ -1219,6 +1228,62 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 )
         residual[:] = remaining
 
+    def _plan_reserve(self, sid, cfg, plan, slots, params, periods, now, boost_until):
+        """Only an explicitly armed, correctly linked load can replace its plan."""
+        mode = "active" if cfg.reserve_active else "shadow"
+        plan.reserve = {"mode": mode, "status": "unavailable"}
+        if not plan.enabled:
+            plan.reserve["status"] = "disabled"
+            return periods
+        if (
+            not cfg.draw_kw
+            or cfg.draw_kw <= 0
+            or not math.isfinite(cfg.draw_kw)
+            or not cfg.controlled_entity
+            or cfg.coexist
+            or cfg.mode is not engine.ScheduleMode.NON_SEQUENTIAL
+            or cfg.min_run_minutes
+            or cfg.min_off_minutes
+            or cfg.earliest
+            or cfg.deadline
+        ):
+            plan.reserve["status"] = "unsupported"
+            return periods
+        state = self.hass.states.get(cfg.reserve_entity)
+        if not state or not _usable(state.state) or state.attributes.get("restored"):
+            return periods
+        target = er.async_get(self.hass).async_get_entity_id("number", DOMAIN, f"{sid}_target")
+        forecast = reserve.parse(state.attributes.get("reserve_forecast"), target, now)
+        if forecast is None:
+            return periods
+        if forecast.away and not forecast.requirements:
+            plan.reserve["status"] = "away"
+            return periods
+        if params is None:
+            params = build_load_params(
+                cfg,
+                dt_util.as_local(now),
+                plan.target_minutes,
+                delivered_minutes=plan.delivered_minutes,
+                draw_kw=cfg.draw_kw,
+            )
+        candidate, info = reserve.evaluate(
+            forecast,
+            slots,
+            params,
+            periods,
+            now,
+            boost_until if boost_until and boost_until > now else None,
+        )
+        plan.reserve.update(info)
+        if not cfg.reserve_active or candidate is periods:
+            return periods
+        if any(p.start <= now < p.end for p in candidate):
+            plan.error = None
+        if slots:
+            plan.quarter_end = engine.active_quarter_end(slots, candidate, now)
+        return candidate
+
     async def _async_update_data(self) -> dict[str, LoadPlan]:
         """Recompute every load's plan, allocating solar excess by priority."""
         self._init_runtime()  # pick up newly-added subentries
@@ -1288,6 +1353,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             )
             periods: list[Period] = []
             slots = base_slots
+            params = None
             rat: PlanRationale | None = None
             if not rt.enabled:
                 rat = rationale.state_only(cfg.mode, rationale.SKIP_DISABLED, solar_enabled=solar)
@@ -1380,6 +1446,12 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 rat = rationale.state_only(
                     cfg.mode, rationale.SKIP_NO_PRICE_DATA, solar_enabled=solar
                 )
+            if cfg.reserve_entity:
+                periods = self._plan_reserve(
+                    subentry_id, cfg, plan, slots, params, periods, now_utc, rt.boost_until
+                )
+                if cfg.reserve_active and params and slots:
+                    rat = rationale.explain(slots, params, periods, now=now)
             # A manual boost overrides both the price plan and the enable switch.
             if rt.boost_until and now_utc < rt.boost_until:
                 periods = self._boost_periods(
