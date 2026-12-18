@@ -42,6 +42,7 @@ from .const import (
     CONF_FEEDBACK_IDLE_W,
     CONF_FORECAST_PRICE_ENTITY,
     CONF_FORECAST_PRICE_MARGIN,
+    CONF_FORECAST_RISK_PCT,
     CONF_HORIZON_HOURS,
     CONF_KEEP_ON_PRICE,
     CONF_LIVE_SELL_ENTITY,
@@ -62,6 +63,9 @@ from .const import (
     CONF_SELL_PRICE_ENTITY,
     CONF_SELL_THRESHOLD,
     CONF_SOLAR_FORECAST_ENTITY,
+    CONF_SOLAR_HISTORY_DAYS,
+    CONF_SOLAR_PRODUCTION,
+    CONF_SOLAR_REFERENCE,
     CONF_TARGET_MINUTES,
     CONF_TARGET_REVISION,
     CONF_TARGET_TYPE,
@@ -76,6 +80,7 @@ from .const import (
     DEFAULT_PRIORITY,
     DEFAULT_RUNS_PER_DAY,
     DEFAULT_SELL_THRESHOLD,
+    DEFAULT_SOLAR_HISTORY_DAYS,
     DEFAULT_TARGET_MINUTES,
     DEFAULT_TARGET_TYPE,
     DEFAULT_TEMP_MIN,
@@ -156,6 +161,33 @@ def _hub_schema(defaults: dict) -> vol.Schema:
                     max=5000,
                     step=50,
                     unit_of_measurement="W",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            ),
+            vol.Optional(CONF_SOLAR_REFERENCE, description=suggest(CONF_SOLAR_REFERENCE)): _SENSOR,
+            vol.Optional(
+                CONF_SOLAR_PRODUCTION, description=suggest(CONF_SOLAR_PRODUCTION)
+            ): _SENSOR,
+            vol.Optional(
+                CONF_SOLAR_HISTORY_DAYS,
+                default=defaults.get(CONF_SOLAR_HISTORY_DAYS, DEFAULT_SOLAR_HISTORY_DAYS),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=2,
+                    max=14,
+                    step=1,
+                    unit_of_measurement="d",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            ),
+            vol.Optional(
+                CONF_FORECAST_RISK_PCT, description=suggest(CONF_FORECAST_RISK_PCT)
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0,
+                    max=100,
+                    step=1,
+                    unit_of_measurement="%",
                     mode=selector.NumberSelectorMode.BOX,
                 )
             ),
@@ -333,6 +365,7 @@ def _load_schema(defaults: dict) -> vol.Schema:
                     ("comfort_pct", 2, 100, 1, "%"),
                     ("full_pct", 2, 100, 1, "%"),
                     ("calibration_days", 1, 30, 1, "d"),
+                    ("tank_steps_per_quarter", 2, 16, 1, "steps"),
                 )
             },
             vol.Optional(

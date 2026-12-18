@@ -46,13 +46,18 @@ from .const import (
     CONF_DELIVERED_ENTITY,
     CONF_FORECAST_PRICE_ENTITY,
     CONF_FORECAST_PRICE_MARGIN,
+    CONF_FORECAST_RISK_PCT,
     CONF_RESERVE_ACTIVE,
     CONF_RESERVE_ENTITY,
     CONF_SELL_PRICE_ENTITY,
     CONF_SOLAR_FORECAST_ENTITY,
+    CONF_SOLAR_HISTORY_DAYS,
+    CONF_SOLAR_PRODUCTION,
+    CONF_SOLAR_REFERENCE,
     CONF_TARGET_REVISION,
     DEFAULT_BASELINE_W,
     DEFAULT_FORECAST_PRICE_MARGIN,
+    DEFAULT_SOLAR_HISTORY_DAYS,
     DOMAIN,
     ERROR_AWAITING_PRICES,
     ISSUE_COMPETING_CONTROLLER,
@@ -282,6 +287,8 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         self._forecast_margin: float = float(
             entry.data.get(CONF_FORECAST_PRICE_MARGIN, DEFAULT_FORECAST_PRICE_MARGIN)
         )
+        self.solar_fit = solar_source.SolarFit()
+        self.forecast_margins: dict[str, float] = {}
         # Per-load runtime state, keyed by subentry_id.
         self.runtime: dict[str, LoadRuntime] = {}
         # Foreign changes seen on each load's controlled entity (see
@@ -855,6 +862,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         self, real: list[price_source.ForecastSlot]
     ) -> list[price_source.ForecastSlot]:
         """Predictor forecast slots beyond the real-price horizon (+ margin)."""
+        self.forecast_margins = {}
         if not self._forecast_entity:
             return []
         state = self.hass.states.get(self._forecast_entity)
@@ -872,15 +880,23 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         # wall time twice. A forecast slot straddling the seam is clipped.
         real_end = max((s.end for s in real), default=None)
         out: list[price_source.ForecastSlot] = []
+        risk = self.config_entry.data.get(CONF_FORECAST_RISK_PCT)
+        margins = []
         for f in forecast:
             start = f.start if real_end is None else max(f.start, real_end)
             if f.end <= start:
                 continue
+            margin = f.margin(self._forecast_margin, risk)
+            margins.append(margin)
             out.append(
-                price_source.ForecastSlot(
-                    start=start, end=f.end, buy=f.buy + self._forecast_margin, sell=f.sell
-                )
+                price_source.ForecastSlot(start=start, end=f.end, buy=f.buy + margin, sell=f.sell)
             )
+        if margins:
+            self.forecast_margins = {
+                "min": min(margins),
+                "max": max(margins),
+                "discounted_slots": sum(m < self._forecast_margin for m in margins),
+            }
         return out
 
     @callback
@@ -926,7 +942,9 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             ):
                 # If PV starts or ends inside a price slot, baseline consumption
                 # outside that interval cannot offset exports inside it.
-                power = pv.power_kw - self._baseline_kw_for(engine.Slot(start, end, buy=0.0))
+                power = pv.power_kw * self.solar_fit.factor - self._baseline_kw_for(
+                    engine.Slot(start, end, buy=0.0)
+                )
                 if power > 0:
                     surplus.append(solar_source.SolarPeriod(start, end, power))
         return surplus
@@ -938,12 +956,49 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             return self._baseline_profile.get(hour, self._baseline_kw)
         return self._baseline_kw
 
+    async def _async_fit_solar(self) -> None:
+        """Read two daily sensors once at setup and on the daily baseline refresh."""
+        data = self.config_entry.data
+        reference = data.get(CONF_SOLAR_REFERENCE)
+        production = data.get(CONF_SOLAR_PRODUCTION)
+        if not reference or not production or reference == production or not self._solar_entities:
+            return
+        days = int(data.get(CONF_SOLAR_HISTORY_DAYS, DEFAULT_SOLAR_HISTORY_DAYS))
+        end = dt_util.start_of_local_day()
+        start = dt_util.as_utc(end - timedelta(days=days + 1))
+
+        def fit():
+            from homeassistant.components.recorder.history import state_changes_during_period
+
+            def rows(entity):
+                return state_changes_during_period(
+                    self.hass,
+                    start,
+                    dt_util.as_utc(end),
+                    entity,
+                    no_attributes=False,
+                    include_start_time_state=False,
+                ).get(entity, [])
+
+            return solar_source.fit_daily_production(
+                rows(reference), rows(production), end.tzinfo, end.date(), days
+            )
+
+        try:
+            from homeassistant.components.recorder import get_instance
+
+            self.solar_fit = await get_instance(self.hass).async_add_executor_job(fit)
+        except Exception:
+            # Missing history must never prevent a price-based plan.
+            _LOGGER.debug("Could not read solar production history", exc_info=True)
+
     async def async_refresh_baseline(self) -> None:
         """Rebuild the hour-of-day baseline from the consumption sensor's stats.
 
         Best-effort: silently keeps the flat baseline if the recorder isn't
         available or the sensor has no statistics yet.
         """
+        await self._async_fit_solar()
         if not self._baseline_entity:
             return
         try:

@@ -213,6 +213,7 @@ explicitly enabled. The old comparison and its recorder attributes are retired.
 | Emergency | 20% | Start at or below this estimate even without tariffs |
 | Comfort | 30% | Strongly penalize projected deficits |
 | Preferred full charge | 100% | Allow cheap preheating up to this level |
+| Tank energy steps per quarter-hour | 8 | Distinguish nearby charge levels while comparing plans. Range 2–16, previously 2 |
 | Calibration | 7 days | Plan for a thermostat trip by this age of the last real anchor |
 | Horizon | 72 h | Use the available forecast up to this limit |
 | Planning cost per extra run | €0.05 | Discourage switching for small savings |
@@ -234,6 +235,32 @@ can override the price cap. Normal manual holds, boosts and relay protections
 still apply. If the tank data are stale, missing, mismatched or the household
 is away without a known return, ordinary scheduling resumes. With no prices,
 the existing outage failsafe applies and emergency recovery can start now.
+
+### Adjust forecast confidence
+
+Open **Settings → Devices & services → Load Scheduler → Reconfigure** on
+the hub. These settings apply across loads. Change **Tank · energy steps
+per quarter-hour** on the individual load. A higher precision takes more
+CPU and leaves switching intervals unchanged.
+
+* **Forecast risk weight** is optional. At 50%, a forecast of 9 c/kWh
+  with an upper estimate (P90) of 13 c/kWh costs 11 c/kWh in the planner.
+  **Forecast confidence margin** caps the premium. Clear the weight for a
+  fixed margin. Missing or invalid P10/P90 values use the fixed margin.
+  Stale feeds are excluded. Published prices are untouched.
+* **Solar forecast for tomorrow** and **Measured solar production today**
+  take daily energy sensors in Wh or kWh for the same array. The latter must
+  reset daily. The scheduler compares the latest afternoon or evening
+  forecast for each completed day with that day's output. It scales forecast
+  power by the ratio of totals, capped at 100%, before subtracting household
+  consumption. Live export control stays independent.
+* **Solar comparison period** defaults to five completed local days.
+  Set 2–14 days to trade faster response for smoother estimates. The fit
+  refreshes at setup and 03:30 local time. At least two matched days and
+  0.5 kWh of forecast energy are needed. Otherwise the forecast passes
+  through unchanged. Clear either sensor to disable learning.
+  Download hub diagnostics and inspect `planning` for the applied factor,
+  matched totals and range of price premiums.
 
 The version 2 `reserve_forecast` attribute includes offset-aware `generated_at`,
 `target_entity`, `capacity_kwh`, `charge_pct`, `floor_pct`, `showers`, `shower_kwh`,

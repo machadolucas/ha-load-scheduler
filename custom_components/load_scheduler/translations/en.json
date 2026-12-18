@@ -18,7 +18,11 @@
           "predicted_net_energy_entity": "Predicted end-of-interval net-energy sensor (optional)",
           "net_export_threshold": "Export threshold to start diverting (kWh)",
           "live_sell_entity": "Live sell-price sensor (optional)",
-          "sell_threshold": "Only divert when live sell is below this (€/kWh)"
+          "sell_threshold": "Only divert when live sell is below this (€/kWh)",
+          "forecast_risk_pct": "Forecast risk weight (optional)",
+          "solar_reference_entity": "Solar forecast for tomorrow (daily energy)",
+          "solar_production_entity": "Measured solar production today (daily energy)",
+          "solar_history_days": "Solar comparison period"
         },
         "data_description": {
           "buy_price_entity": "A sensor exposing today/tomorrow price slots in its attributes (e.g. Nord Pool, ENTSO-e, or a day-ahead template). Used to find the cheapest run times.",
@@ -27,10 +31,14 @@
           "consumption_baseline_w": "Flat fallback for the always-on house load subtracted from the PV forecast to estimate exportable excess. Used when no baseline sensor is set or it has no statistics yet.",
           "baseline_entity": "A house-consumption power sensor (W). Its long-term statistics build an hour-of-day baseline that's subtracted from the PV forecast — more accurate than the flat value, and it needs no high-frequency history.",
           "forecast_price_entity": "A predictor sensor estimating prices BEYOND the real day-ahead horizon (e.g. day-after-tomorrow, from Finland wind + temperature + solar forecasts). Used only for slots later than the real prices, so a load with a multi-day horizon can bet on a forecast-cheaper window.",
-          "forecast_price_margin": "Added to forecast prices so a load only defers to a forecast window when it's cheaper than the known prices by at least this much — your confidence in the forecast.",
+          "forecast_price_margin": "Fixed premium for forecast prices. With a risk weight, this is the maximum and the fallback if the forecast lacks a valid range. Stale feeds are excluded.",
           "net_energy_entity": "Enables real-time divert: when this shows live export beyond the threshold (and selling isn't worth it), surplus is dispatched to solar-enabled loads by priority.",
           "predicted_net_energy_entity": "Optional, and preferred when available. A sensor predicting the net energy by the end of the current metering interval (e.g. the 15-min net extrapolated to its close). When set, divert is driven by this projection alone — the live net sensor isn't needed: a load is only switched ON if its own draw for the rest of the interval still leaves the interval closing in export, and diverted loads are shed once it projects an import. If this sensor becomes unavailable, divert releases its loads and the schedule takes over.",
-          "live_sell_entity": "When set, divert only runs while the live sell price is below the threshold (i.e. selling the surplus isn't worth more than self-consuming it)."
+          "live_sell_entity": "When set, divert only runs while the live sell price is below the threshold (i.e. selling the surplus isn't worth more than self-consuming it).",
+          "forecast_risk_pct": "Use this share of the gap between the forecast and its upper estimate (P90). Try 50%. Clear for a fixed margin. Published prices are unaffected.",
+          "solar_reference_entity": "Choose tomorrow’s forecast total in kWh or Wh for the whole array. Clear either daily sensor to disable learning.",
+          "solar_production_entity": "Choose the matching inverter total that resets daily (kWh or Wh). Planning uses the measured fraction of predicted output, up to 100%. Live diversion stays independent.",
+          "solar_history_days": "Completed days to compare. Shorter periods adapt sooner to snow and melting. Requires at least two matched days and 0.5 kWh predicted."
         }
       },
       "reconfigure": {
@@ -50,7 +58,18 @@
           "predicted_net_energy_entity": "Predicted end-of-interval net-energy sensor (optional)",
           "net_export_threshold": "Export threshold to start diverting (kWh)",
           "live_sell_entity": "Live sell-price sensor (optional)",
-          "sell_threshold": "Only divert when live sell is below this (€/kWh)"
+          "sell_threshold": "Only divert when live sell is below this (€/kWh)",
+          "forecast_risk_pct": "Forecast risk weight (optional)",
+          "solar_reference_entity": "Solar forecast for tomorrow (daily energy)",
+          "solar_production_entity": "Measured solar production today (daily energy)",
+          "solar_history_days": "Solar comparison period"
+        },
+        "data_description": {
+          "forecast_price_margin": "Fixed premium for forecast prices. With a risk weight, this is the maximum and the fallback if the forecast lacks a valid range. Stale feeds are excluded.",
+          "forecast_risk_pct": "Use this share of the gap between the forecast and its upper estimate (P90). Try 50%. Clear for a fixed margin. Published prices are unaffected.",
+          "solar_reference_entity": "Choose tomorrow’s forecast total in kWh or Wh for the whole array. Clear either daily sensor to disable learning.",
+          "solar_production_entity": "Choose the matching inverter total that resets daily (kWh or Wh). Planning uses the measured fraction of predicted output, up to 100%. Live diversion stays independent.",
+          "solar_history_days": "Completed days to compare. Shorter periods adapt sooner to snow and melting. Requires at least two matched days and 0.5 kWh predicted."
         }
       }
     },
@@ -117,7 +136,8 @@
             "temp_entity": "Low-temperature safety sensor (optional)",
             "temp_min": "Force heat below this temperature (°C)",
             "feedback_entity": "Actual-heating feedback sensor (optional)",
-            "feedback_idle_w": "Element idle below this power (W)"
+            "feedback_idle_w": "Element idle below this power (W)",
+            "tank_steps_per_quarter": "Tank · energy steps per quarter-hour"
           },
           "data_description": {
             "mode": "Non-sequential = the cheapest scattered slots (pausable loads). Sequential = the cheapest contiguous block(s). Informational = compute and display only, never switch anything.",
@@ -145,7 +165,8 @@
             "draw_kw": "The load's power, used to value how much of a slot's solar excess it can actually absorb. Without it, any excess counts as fully solar.",
             "priority": "When several loads compete for the same solar surplus, higher-priority loads claim it first.",
             "temp_entity": "For comfort/secondary heat (e.g. floor heating): when this temperature drops below the threshold, the load is forced on regardless of price.",
-            "feedback_entity": "Power (or on/off) of the heating element itself (e.g. an LVV LED detector). Used so a load that is already satisfied (running but idle) isn't given more solar."
+            "feedback_entity": "Power (or on/off) of the heating element itself (e.g. an LVV LED detector). Used so a load that is already satisfied (running but idle) isn't given more solar.",
+            "tank_steps_per_quarter": "Higher values distinguish closer tank levels and use more CPU. Default 8, previous precision 2. Switching still follows the tariff intervals."
           }
         }
       }

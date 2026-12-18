@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.27.0 — 2026-12-18
+
+- Refine stored-energy planning to avoid unnecessary top-ups after a
+  near-full overnight charge. Adjust precision on each tank load.
+- Optionally weight the forecast price premium using per-slot uncertainty,
+  bounded by the existing confidence margin.
+- Learn a solar production adjustment from completed days of inverter and
+  day-ahead forecast history. Inspect both adjustments in hub diagnostics.
+
 ## 0.26.0 — 2026-12-17
 
 - Adjust switching cost independently for each scattered load. Plans can

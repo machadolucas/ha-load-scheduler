@@ -176,7 +176,8 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   turn_off is retried rather than disowned. When a coexist load *is* left on unowned outside every period for
   `UNOWNED_RUN_HOURS`, the `unowned_run` repair says so, because nothing else
   will ever switch it off.
-- **Solar excess** is forecast PV less baseline. A shared timeline starts
+- **Solar excess** is forecast PV scaled by the optional ratio of measured
+  to predicted daily energy, capped at one, then reduced by the baseline. A shared timeline starts
   at the current instant and splits at price, forecast and run boundaries.
   Higher-priority loads consume only the energy available during their runs.
   A brief surplus cannot pay for earlier grid minutes in the same quarter.
@@ -242,9 +243,9 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   engine can defer an expensive day to a cheaper next one without escaping the
   daily window the wizard collected. The coordinator's `_price_slots` appends an optional
   predictor **forecast entity**'s slots for times *beyond* the real day-ahead
-  horizon (filtered to `start > last real slot`), adding a confidence margin to
-  their buy price so a forecast window only wins when it's cheaper by more than
-  the margin. Minimum-service still bounds how long a load may be deferred.
+  horizon (clipped at the end of published prices). With a configured risk
+  weight and a valid P10 < buy < P90 band, the margin is the smaller of the
+  fixed premium and the weighted P90 upside. Otherwise it stays fixed. Minimum-service still bounds how long a load may be deferred.
 
 See [scheduling-algorithms](../custom_components/load_scheduler/engine.py) (the
 engine docstrings) and the per-module docstrings for details.

@@ -269,3 +269,25 @@ def test_legacy_target_is_not_added_to_tank_demand():
     plan, info = solve([0.3] * 6, charge=90, age=166, policy=reserve.Policy(full_pct=80))
     assert plan[0].end <= NOW + 2 * HOUR
     assert max(p["charge_pct"] for p in info["projection"]) == 100
+
+
+def test_precision_preserves_cheaper_overnight_path_near_full_tank():
+    prices = (
+        [0.25] * 3
+        + [0.07] * 5
+        + [0.25] * 8
+        + [0.108]
+        + [0.25] * 11
+        + [0.102] * 4
+        + [0.25] * 18
+        + [0.085] * 5
+        + [0.25] * 17
+    )
+    args = dict(charge=55, age=138)
+    coarse, _ = solve(prices, policy=reserve.Policy(tank_steps_per_quarter=2), **args)
+    fine, info = solve(prices, **args)
+    assert any(p.start == NOW + 16 * HOUR for p in coarse)
+    assert all(p.end <= NOW + 8 * HOUR or p.start >= NOW + 28 * HOUR for p in fine)
+    assert max(p["charge_pct"] for p in info["projection"][:121]) == 100
+    assert min(p["charge_pct"] for p in info["projection"]) >= 30
+    assert sum(p.estimated_cost(3) for p in fine) < sum(p.estimated_cost(3) for p in coarse)

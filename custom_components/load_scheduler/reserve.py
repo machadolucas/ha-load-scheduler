@@ -30,6 +30,7 @@ class Policy:
     full_pct: float = 100
     calibration_days: float = 7
     split_cost: float = 0.05
+    tank_steps_per_quarter: float = 8
 
     @classmethod
     def from_config(cls, data):
@@ -40,6 +41,8 @@ class Policy:
             0 < self.emergency_pct < self.comfort_pct <= self.full_pct <= 100
             and 1 <= self.calibration_days <= 30
             and 0 <= self.split_cost <= 5
+            and 2 <= self.tank_steps_per_quarter <= 16
+            and self.tank_steps_per_quarter % 1 == 0
         )
 
 
@@ -176,11 +179,13 @@ def _steps(f, slots, params, now, boost_until):
 def _choose(steps, params, policy, f, ready, due, initial):
     """Shortest path over time, stored kWh, relay state and calibration.
 
-    The key groups equivalent paths to within half a purchased quarter.
+    Group nearby energy levels at a fraction of a purchased quarter.
+    Coarse grouping can hide useful energy left after thermostat clipping.
     Keep the actual energy (including clipped starts and thermostat saturation)
     on each path. The bit mask reconstructs the one winning schedule.
     """
     draw = params.draw_kw
+    bins_per_kwh = 4 * policy.tank_steps_per_quarter / draw
     unit = f.capacity / 100
     emergency = policy.emergency_pct * unit
     comfort = policy.comfort_pct * unit
@@ -249,7 +254,7 @@ def _choose(steps, params, policy, f, ready, due, initial):
                         _COMFORT_COST * max(0, comfort - amount)
                         + _BUFFER_COST * max(0, ready - amount)
                     )
-                key = (round(amount * 8 / draw), on, hit and calibrate, round(remaining, 3))
+                key = (round(amount * bins_per_kwh), on, hit and calibrate, round(remaining, 3))
                 if key not in next_paths or value < next_paths[key][0]:
                     next_paths[key] = (value, amount, remaining, mask | (int(on) << index))
         paths = next_paths
@@ -334,6 +339,7 @@ def evaluate(f: Forecast, slots, params, policy, now, boost_until=None):
         "comfort_pct": policy.comfort_pct,
         "emergency_pct": policy.emergency_pct,
         "split_cost": policy.split_cost,
+        "tank_steps_per_quarter": policy.tank_steps_per_quarter,
         "after_showers_pct": round(max(0, f.charge - f.showers * f.shower_kwh / unit), 1),
         "projected_low_pct": round(low / unit, 1),
         "reason": reason,

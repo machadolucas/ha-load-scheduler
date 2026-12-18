@@ -28,6 +28,11 @@ CONF_RESERVE_ACTIVE = "reserve_active"
 CONF_FORECAST_PRICE_ENTITY = "forecast_price_entity"
 CONF_FORECAST_PRICE_MARGIN = "forecast_price_margin"  # €/kWh added to forecast buy
 DEFAULT_FORECAST_PRICE_MARGIN = 0.0
+CONF_FORECAST_RISK_PCT = "forecast_risk_pct"
+CONF_SOLAR_PRODUCTION = "solar_production_entity"
+CONF_SOLAR_REFERENCE = "solar_reference_entity"
+CONF_SOLAR_HISTORY_DAYS = "solar_history_days"
+DEFAULT_SOLAR_HISTORY_DAYS = 5
 
 DEFAULT_NAME = "Load Scheduler"
 

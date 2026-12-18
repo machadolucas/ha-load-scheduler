@@ -36,6 +36,56 @@ _POWER_KEYS: dict[str, float] = {
 }
 
 
+@dataclass(frozen=True)
+class SolarFit:
+    """Compare final day-ahead estimates with measured daily production (kWh)."""
+
+    days: int = 0
+    predicted: float = 0
+    actual: float = 0
+
+    @property
+    def factor(self) -> float:
+        if self.days < 2 or self.predicted < 0.5:
+            return 1.0
+        return min(1.0, self.actual / self.predicted)
+
+
+def fit_daily_production(reference, production, tz, today, days) -> SolarFit:
+    """Pair completed local dates only. Never carry a reading through a missing day."""
+
+    def daily(rows, offset):
+        values = {}
+        for state in rows:
+            local = state.last_updated.astimezone(tz)
+            day = local.date() + timedelta(days=offset)
+            if not 1 <= (today - day).days <= days:
+                continue
+            # A midnight rollover or a stale overnight counter is not a daily total.
+            if local.hour < (12 if offset else 3):
+                continue
+            values.pop(day, None)
+            unit = state.attributes.get("unit_of_measurement")
+            if (
+                unit not in ("kWh", "Wh")
+                or state.attributes.get("stale")
+                or state.attributes.get("dataCorrect") is False
+            ):
+                continue
+            try:
+                value = float(state.state)
+            except (TypeError, ValueError):
+                continue
+            if isfinite(value) and value >= 0:
+                values[day] = value / (1000 if unit == "Wh" else 1)
+        return values
+
+    predicted = daily(reference, 1)
+    actual = daily(production, 0)
+    pairs = [d for d in actual if predicted.get(d, 0) > 0]
+    return SolarFit(len(pairs), sum(predicted[d] for d in pairs), sum(actual[d] for d in pairs))
+
+
 class SolarFormatError(ValueError):
     """Raised when a solar entity's attributes can't be understood."""
 

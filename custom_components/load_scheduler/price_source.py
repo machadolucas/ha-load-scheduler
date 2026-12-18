@@ -64,6 +64,13 @@ class ForecastSlot:
     end: datetime
     buy: float
     sell: float | None = None
+    upside: float | None = None
+
+    def margin(self, ceiling: float, risk_pct: float | None) -> float:
+        """Use a share of the P90 upside, falling back to the fixed margin."""
+        if risk_pct is None or self.upside is None:
+            return ceiling
+        return min(ceiling, self.upside * risk_pct / 100)
 
 
 @dataclass(frozen=True)
@@ -217,6 +224,7 @@ def _parse_list(items: list[object], spec: FormatSpec) -> list[ForecastSlot]:
     """Turn raw items into sorted, disjoint slots, leaving unpriced time uncovered."""
     scale = 0.01 if spec.buy_key in _CENT_KEYS else 1.0
     parsed: dict[datetime, tuple[datetime | None, float | None, float | None]] = {}
+    upside: dict[datetime, float] = {}
     starts: set[datetime] = set()
     for item in items:
         if not isinstance(item, dict):
@@ -239,6 +247,9 @@ def _parse_list(items: list[object], spec: FormatSpec) -> list[ForecastSlot]:
 
         buy = _to_float(item.get(spec.buy_key))
         sell = _to_float(item.get(spec.sell_key)) if spec.sell_key else None
+        lower, upper = _to_float(item.get("p10")), _to_float(item.get("p90"))
+        if lower is not None and upper is not None and buy is not None and lower < buy < upper:
+            upside[start] = (upper - buy) * scale
         parsed[start] = (end, None if buy is None else buy * scale, sell)
 
     # A row with a known start but no usable price or end still marks a tariff
@@ -262,7 +273,9 @@ def _parse_list(items: list[object], spec: FormatSpec) -> list[ForecastSlot]:
                 continue
         if slots and start < slots[-1].end:
             raise PriceFormatError(f"overlapping price intervals at {start.isoformat()}")
-        slots.append(ForecastSlot(start=start, end=end, buy=buy, sell=sell))
+        slots.append(
+            ForecastSlot(start=start, end=end, buy=buy, sell=sell, upside=upside.get(start))
+        )
     return slots
 
 

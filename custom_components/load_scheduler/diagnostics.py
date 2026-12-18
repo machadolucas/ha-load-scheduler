@@ -97,5 +97,12 @@ async def async_get_config_entry_diagnostics(
         # Full hub config so the sources, forecast and divert wiring are all
         # verifiable from a diagnostics dump (entity IDs only — nothing secret).
         "hub": dict(entry.data),
+        "planning": {
+            "forecast_margins_eur_kwh": coordinator.forecast_margins,
+            "solar_factor": coordinator.solar_fit.factor,
+            "solar_days": coordinator.solar_fit.days,
+            "solar_actual_kwh": coordinator.solar_fit.actual,
+            "solar_predicted_kwh": coordinator.solar_fit.predicted,
+        },
         "loads": loads,
     }
