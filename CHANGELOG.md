@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.27.1 — 2026-12-20
+
+- Keep an active stored-heat quarter through routine forecast updates,
+  including runs started by a timer and tanks with a zero fallback target.
+- Defer remaining minimum service on a nearly full tank when later priced
+  intervals can cover it. Preserve emergency heat, calibration, boosts
+  and the last opportunity to deliver service.
+
 ## 0.27.0 — 2026-12-18
 
 - Refine stored-energy planning to avoid unnecessary top-ups after a

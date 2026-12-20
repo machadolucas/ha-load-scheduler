@@ -228,6 +228,12 @@ heating periods. The buffer is a preference. Expensive hours can temporarily
 leave less than the desired number of showers. Charge estimates cannot
 guarantee water temperature. The tank thermostat may stop drawing early.
 
+Routine updates let the relay finish a selected quarter. When a tank above
+its preferred reserve has room for less than 15 minutes of rated heat, the
+planner can move remaining minimum service to later priced slots before
+midnight. This avoids repeated starts against an idle thermostat. Actual
+feedback still determines how many minutes have been delivered.
+
 The planner uses the current tank balance and expected losses. It counts
 delivered minutes against the daily minimum only. The runtime target remains
 available for fallback. Emergency, comfort, calibration and minimum service

@@ -256,7 +256,7 @@ A validated v2 tank forecast replaces the remaining runtime input for that
 load. The coordinator runs one search in the executor. `reserve.py` evaluates
 successive quarters using effective prices after higher priority solar claims.
 Paths retain exact kWh, daily minutes owed, last relay state, calibration and
-a selection bitmask. Grouping by half-quarter energy bins bounds the search.
+a selection bitmask. Grouping by a configurable fraction of a quarter bounds the search.
 Each transition subtracts predicted losses and caps charge at tank capacity.
 Scheduled time already delivered is reflected in the tank reading.
 
@@ -267,6 +267,18 @@ reported cost uses actual tariffs. Daily minimum and calibration deficits carry
 much larger penalties. Emergency recovery, manual boosts and completion of
 a running quarter are forced. Calibration includes a two-minute allowance for
 thermostat confirmation and only a real observation resets anchor age.
+The coordinator derives local and UTC times from one clock read. Otherwise
+a just-selected period can start microseconds after the instant used to
+identify its quarter. For a timer start, recover the active quarter from
+the previous stored-heat plan. Only an observed run can continue it.
+
+While service remains due, defer an unforced interval if the tank has
+less than a quarter of headroom at rated power, projected charge after
+losses covers the preferred reserve and enough eligible priced minutes
+remain before the daily deadline. Preserve a required calibration. This
+prevents an idle thermostat and unchanged delivery counter from repeatedly
+attracting starts. Replanning always uses actual delivered time.
+
 At the horizon, remaining useful heat is valued at the lower quartile of
 forecast prices, discounted by 25% above the buffer. This avoids treating
 future heat as worthless when the forecast ends.

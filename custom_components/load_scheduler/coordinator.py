@@ -1323,8 +1323,10 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         """Recompute every load's plan, allocating solar excess by priority."""
         self._init_runtime()  # pick up newly-added subentries
 
-        now = dt_util.now()  # local: windows anchor to wall-clock
-        now_utc = dt_util.utcnow()
+        # One instant for clipping the reserve plan and recognising its active
+        # quarter. A second clock read can put the period a few µs in the future.
+        now = dt_util.now()
+        now_utc = dt_util.as_utc(now)
         try:
             base_slots = self._price_slots()
         except price_source.PriceFormatError as err:
@@ -1402,6 +1404,17 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 # min_off / min_separation from that stop.
                 previous = (self.data or {}).get(subentry_id)
                 finish_until = previous.quarter_end if previous else None
+                if (
+                    forecast
+                    and previous
+                    and previous.reserve
+                    and previous.reserve.get("projection")
+                    and not previous.boost_until
+                    and (finish_until is None or finish_until <= now_utc)
+                ):
+                    # A future period can start on the actuator timer between
+                    # two plans. Only a confirmed run can consume this pin.
+                    finish_until = engine.active_quarter_end(base_slots, previous.periods, now_utc)
                 on_since = off_since = None
                 if cfg.controlled_entity and not cfg.is_informational:
                     st = self.hass.states.get(cfg.controlled_entity)
@@ -1442,6 +1455,9 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                         else None
                     ),
                 )
+                if forecast:
+                    # Stored heat can buy a quarter even with a zero runtime target.
+                    params.finish_quarter_until = finish_until
                 if solar and residual and cfg.mode is not engine.ScheduleMode.NON_SEQUENTIAL:
                     # Split for accurate partial-cycle pricing without turning
                     # the edge of a previous solar claim into a legal start.

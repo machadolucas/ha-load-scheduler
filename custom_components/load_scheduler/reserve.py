@@ -201,6 +201,18 @@ def _choose(steps, params, policy, f, ready, due, initial):
     # A deadline in the middle of a tariff interval uses the last complete
     # interval before it. If already overdue, recover at the first opportunity.
     deadline = max((s.end for s in steps if s.end <= due), default=steps[0].end)
+
+    # A full tank can spend an entire quarter powered without delivering
+    # a minute of heat. Defer that service while there are enough *priced*
+    # minutes before the deadline. Gaps cannot make a later start feasible.
+    def service_minutes(step):
+        minutes = step.hours * 60
+        if step.end > midnight or step.cost is None or minutes < engine.TAIL_DEADBAND_MINUTES:
+            return 0
+        return minutes
+
+    later_minutes = sum(map(service_minutes, steps)) if floor else 0
+    quarter_kwh = draw * engine.QUANTUM_MINUTES / 60
     # (score, energy, minutes still owed today, selected intervals)
     paths = {(0, running, False, floor): (0.0, initial, floor, 0)}
     for index, s in enumerate(steps):
@@ -213,6 +225,8 @@ def _choose(steps, params, policy, f, ready, due, initial):
             or hours * 60
             >= (engine.TAIL_DEADBAND_MINUTES if index else 15 - engine.TAIL_DEADBAND_MINUTES)
         )
+        if floor:
+            later_minutes -= service_minutes(s)
         next_paths = {}
         for (_, was_on, calibrated, _), (score, stored, owed, mask) in paths.items():
             urgent = occupied and stored <= emergency
@@ -232,6 +246,15 @@ def _choose(steps, params, policy, f, ready, due, initial):
                         and not owed
                         and not (occupied and amount < comfort)
                         and not needs_anchor
+                    ):
+                        continue
+                    if (
+                        owed
+                        and not forced
+                        and not needs_anchor
+                        and amount >= ready
+                        and f.capacity - stored < quarter_kwh
+                        and later_minutes >= owed
                     ):
                         continue
                     amount += energy

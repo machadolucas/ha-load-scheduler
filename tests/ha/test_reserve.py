@@ -291,3 +291,130 @@ def test_precision_preserves_cheaper_overnight_path_near_full_tank():
     assert max(p["charge_pct"] for p in info["projection"][:121]) == 100
     assert min(p["charge_pct"] for p in info["projection"]) >= 30
     assert sum(p.estimated_cost(3) for p in fine) < sum(p.estimated_cost(3) for p in coarse)
+
+
+async def _tank_with_relay(hass, target, **settings):
+    on = async_mock_service(hass, "homeassistant", "turn_on")
+    off = async_mock_service(hass, "homeassistant", "turn_off")
+    hass.states.async_set("switch.heater", "off")
+    entry = await _setup(
+        hass,
+        {
+            "name": "Tank",
+            "mode": "non_sequential",
+            "target_minutes": target,
+            "controlled_entity": "switch.heater",
+            "draw_kw": 3,
+            "horizon_hours": 48,
+            "reserve_entity": "sensor.tank",
+            "reserve_active": True,
+            **settings,
+        },
+    )
+    sid = next(iter(entry.subentries))
+    number = er.async_get(hass).async_get_entity_id("number", DOMAIN, f"{sid}_target")
+    hub = entry.runtime_data
+
+    async def publish(charge):
+        data = {**snapshot(dt_util.utcnow(), number), "charge_pct": charge}
+        hass.states.async_set("sensor.tank", str(charge), {"reserve_forecast": data})
+        await hub.async_refresh()
+        await hass.async_block_till_done()
+
+    return hub, sid, publish, on, off
+
+
+@pytest.mark.parametrize("target", [0, 180])
+async def test_real_clock_skew_does_not_cancel_running_reserve_quarter(
+    hass, freezer, monkeypatch, target
+):
+    """The UTC clock advances between calls in production, unlike a frozen test clock."""
+    from unittest.mock import Mock
+
+    from custom_components.load_scheduler import coordinator
+
+    freezer.move_to(NOW + timedelta(minutes=1))
+    hub, sid, publish, on, off = await _tank_with_relay(hass, target)
+    clock = Mock(wraps=dt_util)
+    clock.now.side_effect = lambda: dt_util.now() - timedelta(microseconds=4)
+    monkeypatch.setattr(coordinator, "dt_util", clock)
+
+    await publish(19)
+    assert on
+    assert hub.data[sid].quarter_end == NOW + HOUR / 4
+    hass.states.async_set("switch.heater", "on")
+    await hass.async_block_till_done()
+    off.clear()
+    end = NOW + HOUR / 4
+    freezer.tick(timedelta(minutes=2))
+    await publish(99)
+    assert not off
+    assert hub.data[sid].quarter_end == end
+    assert hub.data[sid].active_period(dt_util.utcnow()).end == end
+    freezer.move_to(end + timedelta(milliseconds=1))
+    await publish(99)
+    assert len(off) == 1
+
+
+def test_nearly_full_tank_defers_service_without_forgiving_it():
+    # A saturated thermostat delivers no minutes. A small remainder must
+    # not keep buying the cheapest quarter over and over after each replan.
+    for minute in (0, 15, 30, 45, 60):
+        start = NOW + timedelta(minutes=minute)
+        plan, _ = solve(
+            [0.10, 0.11, 0.19, 0.22],
+            charge=99,
+            age=1,
+            start=start,
+            min_service_minutes=12.7,
+            min_service_by=NOW + 4 * HOUR,
+        )
+        assert plan and plan[0].start >= start + HOUR
+        assert plan[0].end <= NOW + 4 * HOUR and plan[0].minutes >= 12.7
+    start = NOW + timedelta(minutes=45)
+    plan, _ = solve([0.10, 0.2, 0.3], start=start, charge=90, min_service_minutes=12.7)
+    assert plan[0].start == start
+
+
+def test_saturation_never_vetoes_last_service_slot_or_boost():
+    end = NOW + HOUR / 4
+    plan, _ = solve(
+        [0.40, None, 0.10],
+        charge=100,
+        min_service_minutes=60,
+        min_service_by=NOW + 2 * HOUR,
+        cap=0.01,
+    )
+    assert plan[0].start == NOW and plan[0].end == NOW + HOUR
+    plan, _ = solve([0.30, 0.1, 0.1], charge=100, min_service_minutes=15, boost=end)
+    assert plan[0].start == NOW and plan[0].end == end
+
+
+async def test_reserve_period_started_by_timer_is_protected(hass, freezer):
+    """The first plan for a later start has no current-quarter marker."""
+    freezer.move_to(NOW + timedelta(minutes=10))
+    hass.states.async_set("sensor.done", "0", {"unit_of_measurement": "min"})
+    hub, sid, publish, on, off = await _tank_with_relay(
+        hass, 0, min_service_minutes=15, delivered_entity="sensor.done"
+    )
+    await publish(80)
+    assert hub.data[sid].quarter_end is None
+    selected = hub.data[sid].periods[0]
+    assert selected.start > dt_util.utcnow()
+    freezer.move_to(selected.start)
+    on.clear()
+    hub.actuator._unsub_boundary()
+    hub.actuator._boundary_fired(selected.start)
+    await hass.async_block_till_done()
+    assert on
+    hass.states.async_set("switch.heater", "on")
+    await hass.async_block_till_done()
+    off.clear()
+    freezer.tick(timedelta(minutes=2))
+    hass.states.async_set("sensor.done", "15", {"unit_of_measurement": "min"})
+    await publish(99)
+    assert not off
+    assert hub.data[sid].quarter_end == selected.start + HOUR / 4
+    freezer.move_to(selected.start + HOUR / 4)
+    await publish(99)
+    assert len(off) == 1
