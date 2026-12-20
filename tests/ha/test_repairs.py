@@ -102,7 +102,10 @@ async def test_gap_issue_raised_when_no_slot_covers_now(hass: HomeAssistant) -> 
     assert registry.async_get_issue(DOMAIN, ISSUE_PRICE_GAP)
 
 
-async def test_gap_issue_cleared_once_a_slot_covers_now(hass: HomeAssistant) -> None:
+async def test_gap_issue_cleared_once_a_slot_covers_now(hass: HomeAssistant, freezer) -> None:
+    # Keep the independent five-minute tick out of this event-driven
+    # refresh. It can otherwise debounce the price update at xx:x0:02.
+    freezer.move_to("2026-01-02T12:03:30+00:00")
     base = dt_util.now().replace(second=0, microsecond=0)
     _set_prices(hass, base + timedelta(hours=1))
     entry = _entry(hass)

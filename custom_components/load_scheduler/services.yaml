@@ -55,3 +55,68 @@ cancel_boost:
   target:
     entity:
       integration: load_scheduler
+
+schedule_boost:
+  name: Schedule a boost
+  description: Plan extra runtime or a tank charge goal by a deadline. Choose one goal and at most one deadline.
+  target:
+    entity:
+      integration: load_scheduler
+  fields:
+    minutes:
+      name: Extra runtime
+      description: Extra minutes above the plan when you make the request.
+      selector:
+        number: {min: 15, max: 1440, step: 15, unit_of_measurement: min, mode: box}
+    charge_pct:
+      name: Tank charge goal
+      description: Desired stored heat at the deadline for a linked water heater.
+      selector:
+        number: {min: 1, max: 100, step: 1, unit_of_measurement: "%", mode: box}
+    within_hours:
+      name: Within hours
+      description: Hours from now. Defaults to 24 for a new request.
+      selector:
+        number: {min: 0.25, max: 72, step: 0.25, unit_of_measurement: h, mode: box}
+    deadline:
+      name: Exact deadline
+      description: ISO date and time with a UTC offset, within 72 hours.
+      example: "2027-01-15T07:00:00+02:00"
+      selector:
+        text:
+    preview:
+      name: Preview only
+      description: Return the projection without saving a request or switching the load.
+      selector:
+        boolean:
+    replace:
+      name: Replace existing request
+      description: Start over with a new goal. Otherwise minutes add to the existing runtime goal at its original deadline.
+      selector:
+        boolean:
+    override_cap:
+      name: Allow prices above the cap
+      description: Allow extra heat above the price cap for this request only.
+      selector:
+        boolean:
+
+adjust_scheduled_boost:
+  name: Adjust scheduled boost
+  description: Change an active runtime request without resetting its progress or deadline.
+  target:
+    entity:
+      integration: load_scheduler
+  fields:
+    minutes:
+      name: Change in minutes
+      description: Add or subtract whole quarters. Leave at least 15 minutes in the request.
+      required: true
+      selector:
+        number: {min: -1440, max: 1440, step: 15, unit_of_measurement: min, mode: box}
+
+cancel_scheduled_boost:
+  name: Cancel scheduled boost
+  description: Clear the one-shot goal and leave any immediate boost intact.
+  target:
+    entity:
+      integration: load_scheduler

@@ -123,6 +123,37 @@ Each load exposes a `binary_sensor` (running), a merged `schedule` sensor (next
 start + the upcoming periods), a `number` (target), an `enabled` switch and a
 `boost` button; the hub exposes one shared `calendar`.
 
+## Scheduled boost
+
+Tap **Boost** for immediate power. Tap the **clock** beside it to preview and
+schedule a one-off addition to a flexible load. Pick extra minutes or a linked
+tank's desired charge at a deadline. See [the controls](docs/card.md#scheduled-boost)
+for details. The normal target stays unchanged.
+
+An automation can preview an extra hour in the next 12 hours:
+
+```yaml
+action: load_scheduler.schedule_boost
+target:
+  entity_id: sensor.heater_schedule
+data:
+  minutes: 60
+  within_hours: 12
+  preview: true
+response_variable: estimate
+```
+
+Omit `preview` to schedule. Substitute `charge_pct: 90` for `minutes` to use
+the stored-heat model. Supply exactly one goal. Choose `within_hours` (default
+24) or `deadline` (ISO timestamp with offset) up to 72 hours ahead. A repeated
+minutes request adds to the active goal at its original deadline. Use
+`replace: true` to change the deadline or goal type. The price cap applies
+unless you set `override_cap: true` for this request. The actions
+`load_scheduler.adjust_scheduled_boost` (signed `minutes`) and
+`load_scheduler.cancel_scheduled_boost` leave the immediate boost intact.
+Responses contain `scheduled_boost` keyed by load subentry ID. Each value
+matches the schedule sensor's attribute, or is null after cancellation.
+
 ## Scheduling and troubleshooting
 
 - Enter a runtime target in minutes or an energy target in kWh. For example,

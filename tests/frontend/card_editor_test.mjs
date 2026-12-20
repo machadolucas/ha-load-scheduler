@@ -102,8 +102,8 @@ globalThis.CustomEvent = class CustomEventStub {
   }
 };
 
-const { renderWithBoostFocus } = new Function(
-  fs.readFileSync(BUNDLE, "utf8") + "; return { renderWithBoostFocus };",
+const { renderWithBoostFocus, ScheduledBoostControls } = new Function(
+  fs.readFileSync(BUNDLE, "utf8") + "; return { renderWithBoostFocus, ScheduledBoostControls };",
 )();
 
 /* ---- fixtures ---- */
@@ -1071,6 +1071,91 @@ console.log("compact schedule layout and interaction");
     globalThis.setTimeout = oldTimeout;
     Date.now = oldNow;
     card.disconnectedCallback();
+  }
+}
+
+/* ---- scheduled boost ---- */
+{
+  const oldNow = Date.now;
+  Date.now = () => Date.parse("2026-03-28T15:00:00Z");
+  try {
+    const id = "sensor.a_schedule";
+    const deadline = "2026-03-29T12:00:00Z";
+    const estimate = { status:"partial", deadline, minutes:45, planned_minutes:30,
+      remaining_minutes:45, shortfall_minutes:15, baseline_pct:60, projected_pct:82, extra_cost:0.25 };
+    const calls = [];
+    const a = { config:{ mode:"non_sequential", controlled_entity:"switch.a", cap:0.15 },
+      scheduled_boost_supported:true, scheduled_charge_supported:true, scheduled_boost:null, observed_state:"off",
+      periods:[{ start:"2026-03-29T11:00:00Z", end:deadline, scheduled_boost_minutes:15 }] };
+    const card = new (registry.get("load-scheduler-card"))();
+    card.setConfig({ entities:[{ entity:id, boost_minutes:41 }] });
+    const h = {
+      config:{ time_zone:"Europe/Helsinki", currency:"EUR" }, locale:{ language:"en-GB" },
+      states:{ [id]:{ attributes:a, state:deadline } },
+      callWS:async call => {
+        calls.push(call);
+        const request = call.service === "cancel_scheduled_boost" ? null : estimate;
+        return { response:{ scheduled_boost:{ subentry_abc:request } } };
+      },
+    };
+    card._hass = h;
+    card._selected = id;
+    check(card._detail().includes('data-action="scheduled-boost"') && card._detail().includes("Scheduled boost adds 15m"),
+      "supported loads expose the clock beside boost and identify extra planned minutes");
+    check(!card._tile({ entity:id }).includes('data-action="scheduled-boost"'), "idle collapsed tiles retain their original title row");
+    check(card._tile({ entity:id }).includes('data-action="toggle"'), "the existing relay control remains in the tile");
+    const ui = new ScheduledBoostControls(card);
+    Object.assign(ui, { entity:id, mode:"new", effective:45, dialog:{ querySelector() { return null; } } });
+    ui.resetForm();
+    ui.render();
+    check(ui.dialog.innerHTML.includes('value="45"') && ui.dialog.innerHTML.includes('aria-pressed="true"'),
+      "custom rounded tile default is visible in the scheduled dialog");
+    await ui.handle("preview");
+    check(calls.length === 1 && calls[0].service === "schedule_boost" && calls[0].return_response === true &&
+      calls[0].target.entity_id === id && calls[0].service_data.minutes === 45 && calls[0].service_data.deadline === deadline &&
+      calls[0].service_data.preview === true, "preview uses the next run end, the same WS targeting and no mutation");
+    check(ui.dialog.innerHTML.includes("€0.25") && ui.dialog.innerHTML.includes("60% baseline → 82%") &&
+      ui.dialog.innerHTML.includes("15m short"), "preview compares predicted charge and exposes extra cost and shortfall");
+    await ui.handle("confirm");
+    check(calls[1].service_data.preview === undefined && calls[1].service_data.deadline === calls[0].service_data.deadline &&
+      ui.mode === "manage", "confirmation uses the exact preview deadline and reports the active request");
+    await ui.handle("add");
+    check(ui.dialog.innerHTML.includes("Same deadline") && !ui.dialog.innerHTML.includes("Tank charge</button>"),
+      "adding runtime keeps the active request deadline and type");
+    await ui.handle("preview");
+    check(calls[2].service_data.deadline === deadline && calls[2].service_data.replace === false, "adding previews a merge");
+    await ui.handle("manage");
+    await ui.handle("adjust", "-15");
+    check(calls[3].service === "adjust_scheduled_boost" && calls[3].service_data.minutes === -15, "adjust reduces runtime by one quarter hour");
+    await ui.handle("replace");
+    await ui.handle("kind", "charge_pct");
+    await ui.handle("deadline", "custom");
+    ui.input({ name:"deadline", value:"2026-03-29T03:30" });
+    await ui.handle("preview");
+    check(calls.length === 4 && ui.dialog.innerHTML.includes("exists in the Home Assistant time zone"),
+      "the HA spring DST gap is rejected before contacting the service");
+    ui.input({ name:"deadline", value:"2026-03-29T04:30" });
+    await ui.handle("preview");
+    check(calls[4].service_data.charge_pct === 90 && calls[4].service_data.minutes === undefined &&
+      calls[4].service_data.deadline === "2026-03-29T01:30:00.000Z" && calls[4].service_data.replace === true,
+      "custom charge deadline uses the server timezone through DST and previews a replacement");
+    await ui.handle("manage");
+    await ui.handle("cancel-confirm");
+    check(calls.length === 5 && ui.dialog.innerHTML.includes("Cancel this scheduled boost?"), "cancellation requires a deliberate confirmation");
+    await ui.handle("cancel");
+    check(calls[5].service === "cancel_scheduled_boost" && ui.dialog.innerHTML.includes("No scheduled boost"),
+      "a null service response confirms cancellation");
+    a.scheduled_boost = estimate;
+    const tile = card._tile({ entity:id });
+    check(tile.includes("active tiny") && !tile.includes("15m short"), "active tile uses an in-row clock without adding progress rows");
+    a.scheduled_boost_supported = false;
+    check(!card._detail().includes('data-action="scheduled-boost"') && !card._tile({ entity:id }).includes("active tiny"),
+      "older or unsupported schedule sensors expose no scheduled boost control");
+    a.scheduled_boost_supported = true;
+    a.config = { mode:"informational" };
+    check(!card._detail().includes('data-action="scheduled-boost"'), "advisory loads never expose scheduled boost controls");
+  } finally {
+    Date.now = oldNow;
   }
 }
 

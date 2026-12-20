@@ -16,6 +16,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
+from . import scheduled
 from .const import DEFAULT_NAME, DOMAIN
 from .coordinator import LoadSchedulerConfigEntry, LoadSchedulerCoordinator
 
@@ -49,7 +50,10 @@ class LoadSchedulerCalendar(CoordinatorEntity[LoadSchedulerCoordinator], Calenda
         out: list[CalendarEvent] = []
         for subentry_id, plan in (self.coordinator.data or {}).items():
             name = self.coordinator.load_config(subentry_id).name
-            out.extend(CalendarEvent(start=p.start, end=p.end, summary=name) for p in plan.periods)
+            for p in plan.periods:
+                minutes = scheduled.marked_minutes(plan.scheduled_boost, p)
+                summary = f"{name} (+{minutes:g} min scheduled boost)" if minutes else name
+                out.append(CalendarEvent(start=p.start, end=p.end, summary=summary))
         return out
 
     @property

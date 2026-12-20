@@ -936,6 +936,349 @@ function periodDetails(p, cfg, sym) {
   return `<div class="breakdown"><strong>${esc(source || "Source unknown")}</strong> · Average ${loadRate(sym, p.avg_cost)} · ${estimate}</div>`;
 }
 
+const SCHEDULE_CLOCK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5l3 2"/></svg>';
+const SCHEDULE_LABEL = {
+  scheduled:"Scheduled", paused:"Paused", waiting:"Waiting for a plan", partial:"Partially planned",
+  complete:"Complete", expired:"Expired",
+};
+
+function scheduledActive(request) {
+  return request && !["complete", "expired"].includes(request.status) && Date.parse(request.deadline) > Date.now();
+}
+
+// A datetime-local field has no offset. Resolve the wall time against HA's zone,
+// including both offsets around a DST change, and reject skipped clock times.
+function scheduledDeadline(value, zone) {
+  const wall = Date.parse(`${value}:00Z`);
+  if (!Number.isFinite(wall)) return null;
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone:zone, year:"numeric", month:"2-digit", day:"2-digit",
+    hour:"2-digit", minute:"2-digit", hourCycle:"h23",
+  });
+  const wallAt = stamp => {
+    const p = Object.fromEntries(fmt.formatToParts(stamp).map(({ type, value }) => [type, value]));
+    return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:00Z`);
+  };
+  const candidates = [-86400000, 0, 86400000].map(delta => {
+    const probe = wall + delta;
+    return wall - (wallAt(probe) - probe);
+  }).filter(stamp => wallAt(stamp) === wall && stamp > Date.now());
+  return candidates.length ? new Date(Math.min(...candidates)).toISOString() : null;
+}
+
+function scheduledDateText(hass, value) {
+  const stamp = Date.parse(value);
+  if (!Number.isFinite(stamp)) return "";
+  return new Intl.DateTimeFormat(hass?.locale?.language || hass?.language, {
+    timeZone:hass?.config?.time_zone, weekday:"short", month:"short", day:"numeric",
+    hour:"numeric", minute:"2-digit", timeZoneName:"short",
+  }).format(stamp);
+}
+
+function scheduledSummary(hass, request) {
+  const { status, planned_minutes, shortfall_minutes, remaining_minutes, baseline_pct, projected_pct, extra_cost } = request;
+  const facts = [];
+  if (Number.isFinite(planned_minutes)) facts.push(`${fmtDuration(planned_minutes)} extra planned`);
+  if (Number.isFinite(remaining_minutes)) facts.push(`${fmtDuration(remaining_minutes)} remaining`);
+  const estimate = Number.isFinite(extra_cost) ? `${currencySymbol(hass)}${extra_cost.toFixed(2)}` : "unavailable";
+  const charge = [baseline_pct, projected_pct].some(Number.isFinite)
+    ? `<div>Tank by deadline · ${reservePercent(baseline_pct) || "—"} baseline → ${reservePercent(projected_pct) || "—"} with boost</div>` : "";
+  const windows = (request.periods || []).map(p => {
+    const start = scheduledDateText(hass, p.start);
+    const duration = fmtDuration((Date.parse(p.end) - Date.parse(p.start)) / 60000);
+    return `<div>${esc(start)} · +${esc(duration)}</div>`;
+  }).join("");
+  const short = shortfall_minutes > 0 ? `<div class="ls-schedule-short">${fmtDuration(shortfall_minutes)} short by the deadline</div>` : "";
+  return `<div><strong>${esc(SCHEDULE_LABEL[status] || "Scheduled boost")}</strong> · ${esc(scheduledDateText(hass, request.deadline))}</div>
+    ${facts.length ? `<div>${facts.join(" · ")}</div>` : ""}
+    ${["complete","expired"].includes(status) ? "" : `<div>Estimated additional cost ${esc(estimate)}</div>`}${charge}${short}${windows}`;
+}
+
+function scheduledButton(entity, a, tiny = false) {
+  if (!a.scheduled_boost_supported || a.config?.mode === "informational" || !a.config?.controlled_entity) return "";
+  const active = scheduledActive(a.scheduled_boost);
+  if (tiny && !active) return "";
+  const label = active ? `Scheduled boost · ${SCHEDULE_LABEL[a.scheduled_boost.status] || "Active"}` : "Schedule a boost";
+  return `<button type="button" class="ls-schedule-clock${active ? " active" : ""}${tiny ? " tiny" : ""}"
+    data-action="scheduled-boost" data-entity="${esc(entity)}" title="${esc(label)}"
+    aria-label="${esc(label)}" aria-haspopup="dialog">${SCHEDULE_CLOCK}</button>`;
+}
+
+const SCHEDULE_CSS = `
+  .ls-schedule-clock { position:relative; display:inline-grid; place-items:center; box-sizing:border-box;
+    width:32px; height:32px; flex:none; border:1px solid var(--divider-color,#8886); border-radius:50%;
+    color:var(--secondary-text-color); background:transparent; padding:0; cursor:pointer; }
+  .ls-schedule-clock:hover, .ls-schedule-clock.active { color:var(--primary-color); border-color:currentColor; }
+  .ls-schedule-clock.active::after { content:""; position:absolute; width:6px; height:6px;
+    border-radius:50%; background:currentColor; right:1px; top:1px; }
+  .ls-schedule-clock svg { display:block; width:19px; height:19px; }
+  .ls-schedule-clock.tiny { width:17px; height:17px; border:0; align-self:center; }
+  .ls-schedule-clock.tiny svg { width:16px; height:16px; }
+  .ls-schedule-clock.tiny::after { width:4px; height:4px; right:0; top:0; }
+  .top:has(.ls-schedule-clock.tiny) .open { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .ls-schedule-actions { display:flex; gap:5px; align-items:center; }
+  .run.scheduled-extra .duration { color:var(--primary-color); font-weight:600; }
+  .run.scheduled-extra .duration::after { content:"+ ›"; }
+  .run.scheduled-extra[aria-expanded=true] .duration::after { content:"+ ⌄"; }
+  .ls-schedule-dialog { box-sizing:border-box; width:min(440px,calc(100% - 32px)); max-height:calc(100% - 32px);
+    padding:20px; border:1px solid var(--divider-color,#8885); border-radius:18px;
+    background:var(--card-background-color,#fff); color:var(--primary-text-color,#202124);
+    font:inherit; line-height:1.45; box-shadow:0 12px 40px #0005; }
+  .ls-schedule-dialog::backdrop { background:#0008; }
+  .ls-schedule-dialog header { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .ls-schedule-dialog h2 { font-size:1.25em; margin:0; }
+  .ls-schedule-dialog .ls-schedule-name { color:var(--secondary-text-color); margin:0 0 12px; }
+  .ls-schedule-dialog .ls-schedule-body { display:grid; gap:12px; }
+  .ls-schedule-dialog .ls-schedule-row { display:flex; flex-wrap:wrap; gap:6px; }
+  .ls-schedule-dialog fieldset { display:grid; gap:5px; border:0; margin:0; padding:0; min-width:0; }
+  .ls-schedule-dialog legend { padding:0; margin-bottom:5px; font-weight:600; }
+  .ls-schedule-dialog button, .ls-schedule-dialog input:not([type=checkbox]) { box-sizing:border-box;
+    min-height:36px; border:1px solid var(--divider-color,#8886); border-radius:8px; padding:5px 10px;
+    font:inherit; color:inherit; background:var(--card-background-color,#fff); }
+  .ls-schedule-dialog button { cursor:pointer; text-align:center; }
+  .ls-schedule-dialog button[aria-pressed=true] { border-color:var(--primary-color); color:var(--primary-color); }
+  .ls-schedule-dialog .ls-schedule-primary { background:var(--primary-color,#147aa9); color:var(--text-primary-color,#fff); border-color:transparent; }
+  .ls-schedule-dialog button:disabled { opacity:.55; cursor:default; }
+  .ls-schedule-dialog .ls-schedule-summary { border-radius:9px; padding:9px 11px;
+    background:color-mix(in srgb,var(--primary-text-color,#222) 6%,transparent); }
+  .ls-schedule-dialog .ls-schedule-short, .ls-schedule-dialog .ls-schedule-error { color:var(--error-color,#b3261e); }
+  .ls-schedule-dialog footer { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; }
+`;
+
+class ScheduledBoostControls {
+  constructor(host) {
+    this.host = host;
+  }
+
+  get hass() { return this.host._hass; }
+  get attributes() { return this.hass.states[this.entity]?.attributes || {}; }
+  get active() { return scheduledActive(this.request); }
+
+  open(entity, effective, container) {
+    if (this.dialog?.open) return;
+    this.entity = entity;
+    const a = this.attributes;
+    if (!a.scheduled_boost_supported) return;
+    this.request = a.scheduled_boost;
+    this.source = JSON.stringify(this.request);
+    this.effective = Math.max(15, Math.min(1440, Math.round(effective / 15) * 15));
+    this.mode = this.request ? "manage" : "new";
+    this.resetForm();
+    const dialog = this.dialog = document.createElement("dialog");
+    dialog.className = "ls-schedule-dialog";
+    dialog.setAttribute("aria-label", "Scheduled boost");
+    dialog.addEventListener("close", () => {
+      if (this.dialog !== dialog) return;
+      this.disconnect();
+      const selector = '[data-action="scheduled-boost"]';
+      const buttons = [...container.querySelectorAll(selector)].filter(button => button.dataset.entity === entity);
+      (buttons.find(button => !button.classList.contains("tiny")) || buttons[0])?.focus({ preventScroll:true });
+    });
+    dialog.addEventListener("cancel", event => { if (this.busy) event.preventDefault(); });
+    dialog.addEventListener("click", event => {
+      const button = event.target.closest("[data-schedule]");
+      if (button && !button.disabled) this.handle(button.dataset.schedule, button.dataset.value);
+    });
+    dialog.addEventListener("input", event => this.input(event.target));
+    container.appendChild(dialog);
+    this.render();
+    dialog.showModal();
+  }
+
+  disconnect() {
+    this.dialog?.remove();
+    this.dialog = null;
+    this.busy = false;
+  }
+
+  update() {
+    if (!this.dialog) return;
+    const a = this.attributes;
+    const source = JSON.stringify(a.scheduled_boost);
+    if (this.source === source) return;
+    this.source = source;
+    this.request = a.scheduled_boost;
+    if (this.mode === "manage" && !this.busy) this.render();
+  }
+
+  resetForm() {
+    const now = Date.now();
+    this.nextEnd = this.attributes.periods?.find(p => Date.parse(p.end) > now && Date.parse(p.start) < Date.parse(p.end))?.end;
+    this.kind = "minutes";
+    this.amount = this.effective;
+    this.amountOption = [30, 60, 120].includes(this.amount) ? String(this.amount) : "custom";
+    this.deadlineOption = Date.parse(this.nextEnd) - now <= 72 * 3600000 ? "next" : "24";
+    this.customDeadline = "";
+    this.override = false;
+    this.preview = null;
+    this.pendingData = null;
+    this.error = "";
+  }
+
+  input(target) {
+    if (target.name === "amount") this.amount = target.valueAsNumber;
+    else if (target.name === "deadline") this.customDeadline = target.value;
+    else if (target.name === "override") this.override = target.checked;
+  }
+
+  data() {
+    const amount = this.amount;
+    if (!Number.isFinite(amount) || (this.kind === "minutes" ? amount < 15 || amount > 1440 || amount % 15 : amount <= 0 || amount > 100)) {
+      throw new Error(this.kind === "minutes" ? "Enter 15 to 1440 minutes in 15-minute steps." : "Enter a charge above 0% and up to 100%.");
+    }
+    let deadline;
+    if (this.mode === "add") deadline = this.request?.deadline;
+    else if (this.deadlineOption === "next") deadline = this.nextEnd;
+    else if (this.deadlineOption === "custom") deadline = scheduledDeadline(this.customDeadline, this.hass.config?.time_zone);
+    else deadline = new Date(Date.now() + Number(this.deadlineOption) * 3600000).toISOString();
+    const lead = Date.parse(deadline) - Date.now();
+    if (!(lead > 0)) throw new Error("Choose a future deadline that exists in the Home Assistant time zone.");
+    if (lead > 72 * 3600000) throw new Error("Choose a deadline within 72 hours.");
+    return { [this.kind]:amount, deadline, replace:this.mode === "replace", override_cap:this.override };
+  }
+
+  async handle(action, value) {
+    if (!this.dialog || this.busy) return;
+    this.error = "";
+    if (action === "close") { this.dialog.close(); return; }
+    if (["add", "replace", "new"].includes(action)) {
+      this.mode = action;
+      this.resetForm();
+      if (action === "add") this.override = this.request?.override_cap === true;
+    } else if (action === "edit") {
+      this.preview = this.pendingData = null;
+    } else if (action === "manage") {
+      this.mode = "manage";
+      this.preview = this.pendingData = null;
+    } else if (action === "kind") {
+      this.kind = value;
+      this.amountOption = value === "minutes" ? ([30, 60, 120].includes(this.effective) ? String(this.effective) : "custom") : "90";
+      this.amount = value === "minutes" ? this.effective : 90;
+    } else if (action === "amount") {
+      this.amountOption = value;
+      if (value !== "custom") this.amount = Number(value);
+    } else if (action === "deadline") {
+      this.deadlineOption = value;
+    } else if (action === "cancel-confirm") {
+      this.mode = "cancel";
+    } else {
+      await this.submit(action, value);
+    }
+    if (this.dialog) this.render(action, value);
+  }
+
+  async submit(action, value) {
+    const dialog = this.dialog;
+    const operation = { preview:"schedule_boost", confirm:"schedule_boost", adjust:"adjust_scheduled_boost", cancel:"cancel_scheduled_boost" }[action];
+    if (!operation) return;
+    try {
+      let data = {};
+      if (action === "preview") {
+        this.pendingData = this.data();
+        data = { ...this.pendingData, preview:true };
+      } else if (action === "confirm") {
+        if (!this.preview || !this.pendingData) return;
+        data = this.pendingData;
+      } else if (action === "adjust") data = { minutes:Number(value) };
+      this.busy = true;
+      this.render();
+      const result = await this.hass.callWS({
+        type:"call_service", domain:"load_scheduler", service:operation,
+        target:{ entity_id:this.entity }, service_data:data, return_response:true,
+      });
+      if (this.dialog !== dialog) return;
+      const responses = Object.values(result?.response?.scheduled_boost || {});
+      const response = responses[0];
+      if (responses.length !== 1 || (action === "preview" && !response)) {
+        throw new Error("Scheduled boost status could not be confirmed.");
+      }
+      if (action === "preview") this.preview = response;
+      else {
+        this.request = response;
+        this.mode = "manage";
+        this.preview = this.pendingData = null;
+      }
+    } catch (error) {
+      if (this.dialog === dialog) this.error = error?.message || "Could not update scheduled boost.";
+    } finally {
+      if (this.dialog === dialog) this.busy = false;
+    }
+  }
+
+  button(action, label, { value = "", selected, primary, disabled } = {}) {
+    return `<button type="button" data-schedule="${action}" data-value="${esc(value)}"
+      ${selected === undefined ? "" : `aria-pressed="${selected}"`} ${primary ? 'class="ls-schedule-primary"' : ""}
+      ${this.busy || disabled ? "disabled" : ""}>${esc(label)}</button>`;
+  }
+
+  form() {
+    const b = (...args) => this.button(...args);
+    const row = children => `<div class="ls-schedule-row">${children}</div>`;
+    const group = (name, children) => `<fieldset${this.busy ? " disabled" : ""}><legend>${name}</legend>${children}</fieldset>`;
+    const option = (action, value, label, selected, disabled) => b(action, label, { value, selected:value === selected, disabled });
+    const charge = this.kind === "charge_pct";
+    const add = this.mode === "add";
+    const kinds = this.attributes.scheduled_charge_supported && !add ? group("Boost type", row(
+      option("kind", "minutes", "Extra runtime", this.kind) + option("kind", "charge_pct", "Tank charge", this.kind)
+    )) : "";
+    const amounts = (charge ? ["90", "100"] : ["30", "60", "120"]).map(v => option(
+      "amount", v, charge ? `${v}%` : `+${v}m`, this.amountOption
+    )).join("") + option("amount", "custom", "Custom", this.amountOption);
+    const number = this.amountOption === "custom" ? `<input type="number" name="amount"
+      aria-label="${charge ? "Tank charge percent" : "Extra runtime in minutes"}" min="${charge ? 1 : 15}"
+      max="${charge ? 100 : 1440}" step="${charge ? "any" : 15}" value="${Number.isFinite(this.amount) ? this.amount : ""}">` : "";
+    const amount = group(charge ? "Charge by deadline" : "Extra runtime", row(amounts) + number);
+    const deadline = add ? `<div>Same deadline · ${esc(scheduledDateText(this.hass, this.request?.deadline))}</div>` : group("Deadline", row(
+      option("deadline", "next", "Next run end", this.deadlineOption, !(Date.parse(this.nextEnd) - Date.now() <= 72 * 3600000)) +
+      option("deadline", "12", "In 12h", this.deadlineOption) + option("deadline", "24", "In 24h", this.deadlineOption) +
+      option("deadline", "custom", "Custom", this.deadlineOption)
+    ) + (this.deadlineOption === "custom" ? `<label>Home Assistant time (${esc(this.hass.config?.time_zone || "local")})
+      <input type="datetime-local" name="deadline" value="${esc(this.customDeadline)}"></label>` : ""));
+    const cap = Number.isFinite(this.attributes.config?.cap) && !add ? `<label><input type="checkbox" name="override" ${this.override ? "checked" : ""}
+      ${this.busy ? "disabled" : ""}> Allow runs above the price cap</label>` : "";
+    return `${kinds}${amount}${deadline}${cap}<footer>${this.active ? b("manage", "Back") : ""}${b("preview", "Preview", { primary:true })}</footer>`;
+  }
+
+  render(action, value) {
+    const dialog = this.dialog;
+    const b = (...args) => this.button(...args);
+    let body;
+    if (this.mode === "cancel") {
+      body = `<div>Cancel this scheduled boost?</div><footer>${b("manage", "Back")}${b("cancel", "Cancel boost", { primary:true })}</footer>`;
+    } else if (this.mode === "manage") {
+      const summary = this.request ? scheduledSummary(this.hass, this.request) : "No scheduled boost.";
+      const goal = this.request?.minutes != null ? `+${fmtDuration(this.request.minutes)} requested` :
+        Number.isFinite(this.request?.charge_pct) ? `${reservePercent(this.request.charge_pct)} requested` : "";
+      const activeMinutes = this.active && this.request.minutes != null;
+      body = `<div class="ls-schedule-summary">${goal ? `<div>${goal}</div>` : ""}${summary}</div>
+        <div class="ls-schedule-row">${activeMinutes ? b("adjust", "−15m", { value:-15, disabled:this.request.minutes <= 15 }) +
+          b("adjust", "+15m", { value:15, disabled:this.request.minutes >= 1440 }) : ""}
+        ${activeMinutes ? b("add", "Add runtime") : ""}
+        ${this.active ? b("replace", "Replace") + b("cancel-confirm", "Cancel boost") : b("new", "Schedule a boost", { primary:true })}</div>`;
+    } else if (this.preview) {
+      const label = { add:"Add runtime", replace:"Replace boost" }[this.mode] || "Schedule boost";
+      body = `<div class="ls-schedule-summary">${scheduledSummary(this.hass, this.preview)}</div>
+        <footer>${b("edit", "Edit")}${b("confirm", label, { primary:true })}</footer>`;
+    } else {
+      body = this.form();
+    }
+    const focused = dialog.querySelector(":focus");
+    const focusAction = action || focused?.dataset?.schedule;
+    const focusValue = value ?? focused?.dataset?.value;
+    const name = this.host._entities().find(item => item.entity === this.entity)?.name ||
+      (this.attributes.friendly_name || this.entity).replace(/\s*schedule$/i, "");
+    dialog.innerHTML = `<header><h2>Scheduled boost</h2>${b("close", "Close")}</header>
+      <p class="ls-schedule-name">${esc(name)}</p><div class="ls-schedule-body">${body}
+      ${this.busy ? '<div role="status">Updating…</div>' : ""}
+      ${this.error ? `<div class="ls-schedule-error" role="alert">${esc(this.error)}</div>` : ""}</div>`;
+    if (!dialog.open || this.busy) return;
+    const buttons = [...dialog.querySelectorAll("button:enabled")];
+    const same = buttons.find(button => button.dataset.schedule === focusAction && button.dataset.value === focusValue);
+    const custom = value === "custom" && ["amount", "deadline"].includes(action) ? dialog.querySelector(`[name="${action}"]`) : null;
+    (custom || same || buttons.find(button => button.classList.contains("ls-schedule-primary")) || buttons[0])?.focus();
+  }
+}
+
 const CARD_CSS = `
   .title { font-weight: 600; font-size: 0.92em; padding: 0 2px 7px; }
   .hint { color: var(--secondary-text-color); padding: 4px 2px; font-size: 0.82em; }
@@ -1104,6 +1447,7 @@ class LoadSchedulerCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     boostControls(this).update(hass);
+    this._scheduledUI?.update();
     if (this._selected && this._historySource && this.isConnected) {
       const key = this._historyKey(this._historyEntities(this._selected), this._historyHours());
       if (key !== this._historySource) this._loadHistory(this._selected);
@@ -1122,6 +1466,7 @@ class LoadSchedulerCard extends HTMLElement {
 
   disconnectedCallback() {
     this._historyRequest = null;
+    this._scheduledUI?.disconnect();
     this._boostUI?.disconnect();
     if (this._timer) {
       clearTimeout(this._timer);
@@ -1268,7 +1613,7 @@ class LoadSchedulerCard extends HTMLElement {
         <div class="top">
           <button type="button" class="open" data-action="select" data-entity="${esc(id)}"
             aria-expanded="${selected}" title="${esc(name)}">${esc(name)}</button>
-          ${this._tankBar(item, a)}
+          ${this._tankBar(item, a)}${scheduledButton(id, a, true)}
         </div>
         <div class="${toggle ? "values" : "next"}">${body}</div>
         ${toggle}${flag}
@@ -1284,13 +1629,15 @@ class LoadSchedulerCard extends HTMLElement {
       const rollover = differentDay ? ` <span class="end-day">${cardFormat(this._hass, end, "day")}</span>` : "";
       const key = `${start}/${end}`;
       const expanded = key === this._periodOpen;
+      const extra = !advisory && p.scheduled_boost_minutes > 0;
+      const marker = extra ? `Scheduled boost adds ${fmtDuration(p.scheduled_boost_minutes)}` : "";
       const tag = index === 0 && start > now ? "Next" : "";
-      return `<button type="button" class="run${tag ? " nearest" : ""}" data-action="period"
+      return `<button type="button" class="run${tag ? " nearest" : ""}${extra ? " scheduled-extra" : ""}" data-action="period"
         data-period="${key}" aria-expanded="${expanded}">
         <span class="day">${cardFormat(this._hass, start, "day")}</span>
         <span>${start <= now ? "Now" : cardClock(this._hass, start)}</span><span class="arrow">→</span>
         <span>${cardClock(this._hass, end)}${rollover}</span><span class="tag">${tag}</span>
-        <span class="duration">${fmtDuration((end - start) / 60000)}</span>
+        <span class="duration"${extra ? ` title="${marker}"` : ""}>${fmtDuration((end - start) / 60000)}${extra ? `<span class="boost-sr"> · ${marker}</span>` : ""}</span>
       </button>${expanded ? periodDetails(p, a.config, sym) : ""}`;
     }).join("");
     const totals = [];
@@ -1367,9 +1714,11 @@ class LoadSchedulerCard extends HTMLElement {
   // The same boost group is used by the diagnostic card.
   _boostHtml(item, a) {
     const ctl = loadControls(this._hass, this._selected);
-    if (!ctl.boost) return ""; // informational load: nothing to boost
+    const clock = scheduledButton(this._selected, a);
+    if (!ctl.boost && !clock) return "";
     const { configured, effective } = this._boostMinutes(item, a);
-    return `<div class="detail-side">${boostControls(this).html(this._selected, a, configured, effective, true)}</div>`;
+    const boost = ctl.boost ? boostControls(this).html(this._selected, a, configured, effective, true) : "";
+    return `<div class="detail-side${clock ? " ls-schedule-actions" : ""}">${boost}${clock}</div>`;
   }
 
   _historyHours() {
@@ -1631,7 +1980,7 @@ class LoadSchedulerCard extends HTMLElement {
     this._timer = setTimeout(() => {
       const active = this._root.getRootNode().activeElement;
       const inspecting = this._whyOpen || this._periodOpen || this._historyOpen || this._tipPinned;
-      if (inspecting || this._boostUI?.busy || active?.closest?.("[data-boost-entity]") ||
+      if (inspecting || this._scheduledUI?.dialog?.open || this._boostUI?.busy || active?.closest?.("[data-boost-entity]") ||
           (active?.closest?.(".detail") && active.matches(":focus-visible"))) {
         // A paused panel can stay open across tariff boundaries. Refresh only
         // the selected history while visible, never on every hass state event.
@@ -1690,6 +2039,13 @@ class LoadSchedulerCard extends HTMLElement {
           this._hass.callService("homeassistant", action.dataset.on === "true" ? "turn_off" : "turn_on", { entity_id:entity });
         }
         return;
+      case "scheduled-boost": {
+        const item = this._entities().find(item => item.entity === entity);
+        const a = this._hass.states[entity]?.attributes || {};
+        const { effective } = this._boostMinutes(item, a);
+        (this._scheduledUI ||= new ScheduledBoostControls(this)).open(entity, effective, this._root.parentNode);
+        return;
+      }
       case "why":
         this._whyOpen = !this._whyOpen;
         break;
@@ -1783,10 +2139,10 @@ class LoadSchedulerCard extends HTMLElement {
           a.delivered_minutes,
           a.scheduled_minutes,
           a.est_cost,
-          a.boost_until,
+          a.boost_until, a.scheduled_boost_supported, JSON.stringify(a.scheduled_boost),
           c.controlled_entity,
           c.mode,
-          periods.map((p) => `${p.start}-${p.end}-${p.avg_cost}-${p.est_cost}-${p.source}`).join(","),
+          periods.map((p) => `${p.start}-${p.end}-${p.avg_cost}-${p.est_cost}-${p.source}-${p.scheduled_boost_minutes}`).join(","),
         ].join("|"),
       );
       // The tile's target reads the sibling `number` (value + unit) and the
@@ -1860,7 +2216,7 @@ class LoadSchedulerCard extends HTMLElement {
     const offset = this._historyOpen ? this._root.querySelector?.(".history-log")?.scrollTop : 0;
     this._restoringFocus = true;
     try {
-      renderWithBoostFocus(this._root, `<style>${CARD_CSS}${BOOST_CSS}${HISTORY_CSS}${RESERVE_CSS}</style>${title}${grid}${this._detail()}`);
+      renderWithBoostFocus(this._root, `<style>${CARD_CSS}${BOOST_CSS}${HISTORY_CSS}${RESERVE_CSS}${SCHEDULE_CSS}</style>${title}${grid}${this._detail()}`);
       if (offset) {
         const log = this._root.querySelector(".history-log");
         if (log) log.scrollTop = offset;
@@ -1969,7 +2325,7 @@ function periodsHtml(a, sym) {
       const cost = Number.isFinite(p.avg_cost) ? ` · ${sym}${p.avg_cost.toFixed(3)}/kWh` : "";
       return `<div>${fmtClock(p.start)} → ${fmtClock(p.end)} · ${fmtDuration(mins)} ${
         SOURCE_ICON[p.source] || ""
-      }${cost}</div>`;
+      }${cost}${p.scheduled_boost_minutes > 0 ? ` · +${fmtDuration(p.scheduled_boost_minutes)} scheduled boost` : ""}</div>`;
     })
     .join("");
   const tot = [];
@@ -2189,6 +2545,7 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     boostControls(this).update(hass);
+    this._scheduledUI?.update();
     this._render();
   }
 
@@ -2197,7 +2554,10 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
     this._render();
   }
 
-  disconnectedCallback() { this._boostUI?.disconnect(); }
+  disconnectedCallback() {
+    this._scheduledUI?.disconnect();
+    this._boostUI?.disconnect();
+  }
 
   // Everything the rendered output depends on, as a flat list compared
   // element-wise. HA calls `set hass` on *every* state change in the instance
@@ -2283,6 +2643,8 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
       const mins = parseFloat(this._opt("boost_minutes", 0));
       parts.push(boostControls(this).html(entityId, a, mins > 0 ? mins : null, mins > 0 ? mins : a.target_minutes > 0 ? a.target_minutes : 60));
     }
+    const clock = scheduledButton(entityId, a);
+    if (clock) parts.push(clock);
     if (ctl.enabled) {
       const on = a.enabled !== false;
       parts.push(
@@ -2364,6 +2726,13 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
     const entity = el.dataset.entity;
     if (!this._hass || !entity) return;
     if (boostControls(this).handle(el)) return;
+    if (action === "scheduled-boost") {
+      const a = this._hass.states[entity]?.attributes || {};
+      const mins = parseFloat(this._opt("boost_minutes", 0));
+      const effective = mins > 0 ? mins : a.target_minutes > 0 ? a.target_minutes : 60;
+      (this._scheduledUI ||= new ScheduledBoostControls(this)).open(entity, effective, this);
+      return;
+    }
     if (action === "enable") {
       const turnOn = el.dataset.on !== "true";
       this._hass.callService("switch", turnOn ? "turn_on" : "turn_off", { entity_id: entity });
@@ -2419,7 +2788,7 @@ class LoadSchedulerDiagnosticCard extends HTMLElement {
     const body = entities.length
       ? entities.map((e, i) => this._panel(e, sym, i === 0)).join("")
       : `<div class="hint">No Load Scheduler schedule sensors found — pick them in the card editor.</div>`;
-    renderWithBoostFocus(this._card, `<style>${DIAG_CSS}${BOOST_CSS}${RESERVE_CSS}</style>${title}${body}`);
+    renderWithBoostFocus(this._card, `<style>${DIAG_CSS}${BOOST_CSS}${RESERVE_CSS}${SCHEDULE_CSS}</style>${title}${body}`);
     boostControls(this).afterRender();
   }
 }

@@ -92,6 +92,22 @@ Clicking the bar opens the **`tank_charge`** sensor's more-info dialog (not the
 tile's own). The tooltip shows estimated showers left, plus a calibrating note
 when the sensor reports `calibrated: false`.
 
+### Scheduled boost
+
+Open a load and tap the clock beside **Boost**. Select **Extra runtime**
+(15 minutes to 24 hours in quarter-hour increments) or **Tank charge** when
+a linked tank forecast is available. Choose the end of the next run, 12 or
+24 hours from now, or a date and time in Home Assistant's time zone.
+**Preview** shows the extra intervals, estimated change in cost over the
+plan, projected charge when available and any shortfall. **Schedule boost**
+confirms the request. An active clock also appears on the collapsed tile.
+
+The dialog lets you add time, adjust by 15 minutes, replace a goal or
+cancel it. The clock applies to controlled non-sequential loads without
+minimum run or off times. A disabled load pauses its request while the
+deadline keeps running. The last result stays available until replaced or
+cleared. Planned periods containing additional time carry a plus mark.
+
 ## Usage
 
 Add a Manual card (or the card picker → "Load Scheduler Card"):

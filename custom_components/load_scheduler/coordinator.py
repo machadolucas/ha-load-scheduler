@@ -18,7 +18,7 @@ from __future__ import annotations
 import heapq
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import NamedTuple
 
@@ -37,7 +37,7 @@ from homeassistant.util import dt as dt_util
 
 from . import baseline as baseline_mod
 from . import boost as boost_mod
-from . import competing, engine, price_source, rationale, reserve, solar_source
+from . import competing, engine, price_source, rationale, reserve, scheduled, solar_source
 from .const import (
     CONF_BASELINE_ENTITY,
     CONF_BUY_PRICE_ENTITY,
@@ -187,6 +187,7 @@ class LoadRuntime:
     driven: bool = False
     # Match the saved runtime override to the most recent explicit wizard edit.
     target_revision: int = 0
+    scheduled: scheduled.Request | None = None
 
 
 @dataclass
@@ -218,6 +219,8 @@ class LoadPlan:
     # continue it if the relay comes back ON, never start it on that basis.
     awaiting_relay: bool = False
     reserve: dict | None = None
+    scheduled_boost: dict | None = None
+    charge_supported: bool = False
     daily_progress: dict[str, float | None] = field(default_factory=dict)
 
     def active_period(self, when: datetime) -> Period | None:
@@ -243,6 +246,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             update_interval=None,
             config_entry=entry,
         )
+        self.schedule_inputs: dict[str, scheduled.Inputs] = {}
         self._buy_entity: str = entry.data[CONF_BUY_PRICE_ENTITY]
         self._sell_entity: str | None = entry.data.get(CONF_SELL_PRICE_ENTITY)
         solar = entry.data.get(CONF_SOLAR_FORECAST_ENTITY) or []
@@ -375,6 +379,9 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 ),
                 enabled=saved.get("enabled", True),
                 boost_until=dt_util.parse_datetime(boost_raw) if boost_raw else None,
+                scheduled=scheduled.Request.restore(saved.get("scheduled_boost"))
+                if same and entity
+                else None,
                 driven=bool(entity and same and saved.get("driven", False)),
             )
             self.foreign_log[subentry_id] = [
@@ -398,6 +405,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 CONF_TARGET_REVISION: rt.target_revision,
                 "enabled": rt.enabled,
                 "boost_until": rt.boost_until.isoformat() if rt.boost_until else None,
+                **({"scheduled_boost": rt.scheduled.save()} if rt.scheduled else {}),
                 "driven": rt.driven,
                 "controlled_entity": self.bindings[sid][0],
                 "registry_id": self.bindings[sid][1],
@@ -1093,32 +1101,52 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         start = dt_util.as_utc(dt_util.start_of_local_day())
         end = dt_util.utcnow()
 
+        # Reuse the same history query across midnight. A one-shot request
+        # has a fixed origin independent of the daily target's reset.
+        pending = {
+            sid: r
+            for sid in targets
+            if (r := self.runtime_for(sid).scheduled) and r.minutes and not r.outcome
+        }
+
         def _measure():
-            def rows(entity_id, *, attributes=False):
+            def rows(entity_id, since, *, attributes=False):
                 if not entity_id:
                     return []
                 return state_changes_during_period(
                     self.hass,
-                    start,
+                    since,
                     end,
                     entity_id,
                     no_attributes=not attributes,
                     include_start_time_state=True,
                 ).get(entity_id, [])
 
-            return {
-                sid: _measure_delivery(
-                    rows(target.feedback, attributes=target.unit is None and not target.live),
-                    rows(target.relay),
-                    start,
-                    end,
-                    target,
+            daily, delivered = {}, {}
+            for sid, target in targets.items():
+                request = pending.get(sid)
+                since = min(start, request.created) if request else start
+                feedback = rows(
+                    target.feedback, since, attributes=target.unit is None and not target.live
                 )
-                for sid, target in targets.items()
-            }
+                relay = rows(target.relay, since)
+                daily[sid] = _measure_delivery(feedback, relay, start, end, target)
+                if request:
+                    delivered[sid] = _measure_delivery(
+                        feedback, relay, request.created, min(end, request.deadline), target
+                    )[0]
+            return daily, delivered
 
         try:
-            readings = await get_instance(self.hass).async_add_executor_job(_measure)
+            readings, measured = await get_instance(self.hass).async_add_executor_job(_measure)
+            for sid, minutes in measured.items():
+                rt = self.runtime.get(sid)
+                request = pending[sid]
+                if rt and rt.scheduled is request and minutes >= request.delivered:
+                    rt.scheduled = replace(
+                        request, delivered=minutes, measured_until=end.timestamp()
+                    )
+                    self.save_runtime()
             self._delivered_today = {sid: value for sid, (value, _, _) in readings.items()}
             self._delivery_status.update(
                 {sid: (source, provisional) for sid, (_, source, provisional) in readings.items()}
@@ -1133,6 +1161,32 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     True,
                 )
             _LOGGER.debug("Delivered-today measurement unavailable: %s", err)
+
+    def _scheduled_live_delivery(self, request, cfg, now):
+        """During recorder outages credit only time confirmed by the current states.
+
+        Advance the cursor so overlapping refreshes cannot credit the same
+        segment twice. Recovered history measures from the original start.
+        """
+        end = min(now, request.deadline)
+        start = max(request.created, datetime.fromtimestamp(request.measured_until, now.tzinfo))
+        if end <= start:
+            return request
+        relay = self.hass.states.get(cfg.controlled_entity) if cfg.controlled_entity else None
+        fb = self.hass.states.get(cfg.feedback_entity) if cfg.feedback_entity else None
+        target = DeliveryTarget(
+            cfg.feedback_entity,
+            cfg.controlled_entity,
+            cfg.feedback_idle_w,
+            fb.attributes.get("unit_of_measurement") if fb else None,
+            _usable(fb.state if fb else None),
+        )
+        minutes, _, _ = _measure_delivery(
+            [fb] if fb else [], [relay] if relay else [], start, end, target
+        )
+        return replace(
+            request, delivered=request.delivered + minutes, measured_until=end.timestamp()
+        )
 
     def _solar_enabled(self, cfg: LoadConfig) -> bool:
         return cfg.allow_solar and bool(self._solar_entities)
@@ -1353,7 +1407,13 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         residual = self._excess_by_slot(quarters)
         self._update_price_gap_issue(base_slots, now_utc)
         self._refresh_competing_issues()
+        if any(
+            (r := rt.scheduled) and r.minutes and not r.outcome and now_utc >= r.deadline
+            for rt in self.runtime.values()
+        ):
+            self._delivered_at = None
         await self._maybe_refresh_delivered(now_utc)
+        inputs = {}
 
         # Solar loads first, highest priority first: they claim excess before
         # lower-priority / non-solar loads, which then see only the residual.
@@ -1393,6 +1453,49 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             params = None
             forecast = self._linked_forecast(subentry_id, cfg, plan, now_utc)
             rat: PlanRationale | None = None
+            previous = (self.data or {}).get(subentry_id)
+            request = rt.scheduled
+            committed = None
+            if (
+                previous
+                and previous.scheduled_boost
+                and request
+                and not request.outcome
+                and not previous.boost_until
+            ):
+                committed = engine.active_quarter_end(base_slots, previous.periods, now_utc)
+            if request and not request.outcome:
+                if (
+                    request.minutes
+                    and not cfg.delivered_entity
+                    and source in ("unavailable", "last_known", "none")
+                ):
+                    request = self._scheduled_live_delivery(request, cfg, now_utc)
+                if cfg.delivered_entity and source == "sensor" and request.minutes:
+                    request = request.record_counter(now.date().isoformat(), delivered)
+                if request.deadline <= now_utc:
+                    pct = (
+                        forecast.charge
+                        if forecast and now_utc - request.deadline < timedelta(minutes=5)
+                        else None
+                    )
+                    met = (
+                        (pct is not None and pct >= request.charge_pct)
+                        if request.charge_pct
+                        else (request.owed < engine.TAIL_DEADBAND_MINUTES)
+                    )
+                    request = replace(
+                        request, outcome="complete" if met else "expired", final_pct=pct
+                    )
+                elif (
+                    request.minutes
+                    and not committed
+                    and request.owed < engine.TAIL_DEADBAND_MINUTES
+                ):
+                    request = replace(request, outcome="complete")
+                if request != rt.scheduled:
+                    rt.scheduled = request
+                    self.save_runtime()
             if not rt.enabled:
                 rat = rationale.state_only(cfg.mode, rationale.SKIP_DISABLED, solar_enabled=solar)
             elif base_slots:
@@ -1402,8 +1505,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 # plug would otherwise pin their display block to "now".
                 # And how long ago it last stopped, so the stateless replan keeps
                 # min_off / min_separation from that stop.
-                previous = (self.data or {}).get(subentry_id)
-                finish_until = previous.quarter_end if previous else None
+                finish_until = committed or (previous.quarter_end if previous else None)
                 if (
                     forecast
                     and previous
@@ -1455,8 +1557,8 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                         else None
                     ),
                 )
-                if forecast:
-                    # Stored heat can buy a quarter even with a zero runtime target.
+                if forecast or committed:
+                    # Stored heat and one-shot requests can buy a quarter at a zero target.
                     params.finish_quarter_until = finish_until
                 if solar and residual and cfg.mode is not engine.ScheduleMode.NON_SEQUENTIAL:
                     # Split for accurate partial-cycle pricing without turning
@@ -1493,7 +1595,12 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     periods = engine.compute_plan(slots, params)
                 if (
                     cfg.mode is engine.ScheduleMode.NON_SEQUENTIAL
-                    and (forecast or rt.target_minutes > 0 or cfg.min_service_minutes > 0)
+                    and (
+                        forecast
+                        or committed
+                        or rt.target_minutes > 0
+                        or cfg.min_service_minutes > 0
+                    )
                     and not cfg.min_run_minutes
                     and not cfg.min_off_minutes
                 ):
@@ -1533,6 +1640,49 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 plan.boost_until = rt.boost_until
                 if rat is not None:
                     rat.boost = True
+            # Snapshot before applying the one-shot goal so previews, replacements
+            # and replans never take the previous extras as a new baseline.
+            plan.charge_supported = bool(forecast)
+            ctx = scheduled.Inputs(
+                cfg,
+                now_utc,
+                slots,
+                params,
+                periods,
+                forecast,
+                plan.boost_until,
+                plan.enabled,
+                committed,
+            )
+            inputs[subentry_id] = ctx
+            if request:
+                if request.outcome:
+                    revised, summary, info = scheduled.solve(ctx, request)
+                else:
+                    revised, summary, info = await self.hass.async_add_executor_job(
+                        scheduled.solve, ctx, request
+                    )
+                if subentry_id not in self.config_entry.subentries:
+                    continue
+                if rt.scheduled == request and rt.enabled == plan.enabled:
+                    plan.scheduled_boost = summary
+                    if info:
+                        plan.reserve.update(info)
+                    if revised is not periods:
+                        periods = revised
+                        if info and plan.boost_until:
+                            periods = self._boost_periods(
+                                periods,
+                                now_utc,
+                                plan.boost_until,
+                                base_slots,
+                                slots,
+                                cfg.draw_kw,
+                                solar,
+                            )
+                        plan.quarter_end = engine.active_quarter_end(base_slots, periods, now_utc)
+                        rat = rationale.explain(slots, params, periods, now=now)
+                        rat.boost = bool(plan.boost_until)
             # Claim solar only once the boost is folded in: a boosted run through
             # a solar slot uses that excess too, and deducting before the merge
             # let a lower-priority load plan on the same forecast surplus.
@@ -1570,6 +1720,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             plan.rationale = rat
             self._update_unowned_run_issue(subentry_id, cfg, plan, now_utc)
             plans[subentry_id] = plan
+        self.schedule_inputs = inputs
         return plans
 
 

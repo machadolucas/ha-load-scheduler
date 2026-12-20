@@ -22,6 +22,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import target as target_helpers
 from homeassistant.util import dt as dt_util
 
+from . import scheduled
 from .actuation import LoadActuator
 from .const import (
     ATTR_MINUTES,
@@ -70,6 +71,61 @@ _ADJUST_BOOST_SCHEMA = cv.make_entity_service_schema(
     {vol.Required(ATTR_MINUTES): vol.All(vol.Coerce(float), _finite_nonzero)}
 )
 _CANCEL_BOOST_SCHEMA = cv.make_entity_service_schema({})
+
+
+_SCHEDULE_SCHEMA = cv.make_entity_service_schema(
+    {
+        vol.Exclusive("minutes", "goal"): vol.All(vol.Coerce(float), vol.Range(min=15, max=1440)),
+        vol.Exclusive("charge_pct", "goal"): vol.All(
+            vol.Coerce(float), vol.Range(min=0.01, max=100)
+        ),
+        vol.Exclusive("within_hours", "end"): vol.All(
+            vol.Coerce(float), vol.Range(min=0.01, max=72)
+        ),
+        vol.Exclusive("deadline", "end"): cv.datetime,
+        vol.Optional("preview"): cv.boolean,
+        vol.Optional("override_cap"): cv.boolean,
+        vol.Optional("replace"): cv.boolean,
+    }
+)
+
+
+async def _async_scheduled_service(call: ServiceCall) -> dict:
+    """Preview using immutable plan inputs or update the selected loads together."""
+    loads = _targeted_loads(call.hass, call)
+    now = dt_util.utcnow()
+    changes = []
+    for hub, sid in loads:
+        ctx = hub.schedule_inputs.get(sid)
+        if not ctx:
+            raise ServiceValidationError("Wait for the first load plan")
+        req = None
+        if call.service != "cancel_scheduled_boost":
+            try:
+                req = scheduled.change(
+                    ctx,
+                    hub.runtime_for(sid).scheduled,
+                    now,
+                    hub.data[sid].delivered_minutes,
+                    dt_util.as_local(now).date().isoformat(),
+                    call.data,
+                    call.service == "adjust_scheduled_boost",
+                )
+            except (ValueError, OverflowError) as err:
+                raise ServiceValidationError(str(err)) from err
+        changes.append((hub, sid, ctx, req))
+    result = {}
+    if call.data.get("preview"):
+        for _, sid, ctx, req in changes:
+            _, result[sid], _ = await call.hass.async_add_executor_job(scheduled.solve, ctx, req)
+    else:
+        for hub, sid, _, req in changes:
+            hub.runtime_for(sid).scheduled = req
+        for hub in dict.fromkeys(h for h, _ in loads):
+            hub.save_runtime()
+            await hub.async_refresh()
+        result = {sid: hub.data[sid].scheduled_boost for hub, sid in loads}
+    return {"scheduled_boost": result}
 
 
 def _card_version(path: pathlib.Path) -> str:
@@ -301,6 +357,19 @@ def _async_register_services(hass: HomeAssistant) -> None:
     ones: the handler resolves the hub from the targeted device, and a second
     hub must not re-register (or, on unload, tear down) what the first owns.
     """
+    for name, schema in (
+        ("schedule_boost", _SCHEDULE_SCHEMA),
+        ("adjust_scheduled_boost", _ADJUST_BOOST_SCHEMA),
+        ("cancel_scheduled_boost", _CANCEL_BOOST_SCHEMA),
+    ):
+        if not hass.services.has_service(DOMAIN, name):
+            hass.services.async_register(
+                DOMAIN,
+                name,
+                _async_scheduled_service,
+                schema=schema,
+                supports_response=SupportsResponse.OPTIONAL,
+            )
     if not hass.services.has_service(DOMAIN, SERVICE_BOOST):
         hass.services.async_register(
             DOMAIN, SERVICE_BOOST, _async_boost_service, schema=_BOOST_SCHEMA

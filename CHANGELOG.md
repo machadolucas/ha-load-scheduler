@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.28.0 — 2026-12-20
+
+- Schedule extra runtime or a linked tank charge by a deadline. Preview
+  the cost, extra periods, predicted charge and any shortfall.
+- Adjust, replace or cancel from the clock beside Boost or through HA
+  actions. Keep progress across midnight and restarts. Immediate boosts
+  and daily targets remain independent.
+
 ## 0.27.1 — 2026-12-20
 
 - Keep an active stored-heat quarter through routine forecast updates,

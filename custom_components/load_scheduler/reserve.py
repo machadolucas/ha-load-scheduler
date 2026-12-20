@@ -176,7 +176,21 @@ def _steps(f, slots, params, now, boost_until):
         cursor = until
 
 
-def _choose(steps, params, policy, f, ready, due, initial):
+def _choose(
+    steps,
+    params,
+    policy,
+    f,
+    ready,
+    due,
+    initial,
+    *,
+    checkpoint=None,
+    goal=None,
+    baseline=0,
+    override_cap=False,
+    allow_current=False,
+):
     """Shortest path over time, stored kWh, relay state and calibration.
 
     Group nearby energy levels at a fraction of a purchased quarter.
@@ -200,7 +214,7 @@ def _choose(steps, params, policy, f, ready, due, initial):
     calibrate = due <= steps[-1].end
     # A deadline in the middle of a tariff interval uses the last complete
     # interval before it. If already overdue, recover at the first opportunity.
-    deadline = max((s.end for s in steps if s.end <= due), default=steps[0].end)
+    calibration_end = max((s.end for s in steps if s.end <= due), default=steps[0].end)
 
     # A full tank can spend an entire quarter powered without delivering
     # a minute of heat. Defer that service while there are enough *priced*
@@ -213,8 +227,8 @@ def _choose(steps, params, policy, f, ready, due, initial):
 
     later_minutes = sum(map(service_minutes, steps)) if floor else 0
     quarter_kwh = draw * engine.QUANTUM_MINUTES / 60
-    # (score, energy, minutes still owed today, selected intervals)
-    paths = {(0, running, False, floor): (0.0, initial, floor, 0)}
+    # (score, energy, minutes still owed today, selected intervals, missing deadline kWh)
+    paths = {(0, running, False, floor): (0.0, initial, floor, 0, 0.0)}
     for index, s in enumerate(steps):
         hours = s.hours
         energy = hours * draw
@@ -225,10 +239,18 @@ def _choose(steps, params, policy, f, ready, due, initial):
             or hours * 60
             >= (engine.TAIL_DEADBAND_MINUTES if index else 15 - engine.TAIL_DEADBAND_MINUTES)
         )
+        # Sample the deadline inside a quarter. Its relay still runs the whole
+        # selected step, including any time after the checkpoint.
+        before_goal = checkpoint is not None and index <= checkpoint[0]
+        if before_goal:
+            baseline_on = bool(baseline & (1 << index))
+            if index == 0 and not running and not baseline_on and not allow_current:
+                eligible = False
+        goal_here = before_goal and index == checkpoint[0]
         if floor:
             later_minutes -= service_minutes(s)
         next_paths = {}
-        for (_, was_on, calibrated, _), (score, stored, owed, mask) in paths.items():
+        for (_, was_on, calibrated, _), (score, stored, owed, mask, deficit) in paths.items():
             urgent = occupied and stored <= emergency
             forced = s.forced or urgent
             needs_anchor = calibrate and not calibrated
@@ -236,18 +258,19 @@ def _choose(steps, params, policy, f, ready, due, initial):
                 amount = stored - s.loss
                 value = score
                 remaining = owed
+                missing = deficit
                 if on:
-                    if not forced and not (eligible and (stored < full or owed or needs_anchor)):
-                        continue
-                    if (
-                        not forced
-                        and params.cap is not None
-                        and price > params.cap
-                        and not owed
-                        and not (occupied and amount < comfort)
-                        and not needs_anchor
+                    needs_goal = before_goal and amount < goal
+                    if not forced and not (
+                        eligible and (stored < full or owed or needs_anchor or needs_goal)
                     ):
                         continue
+                    if not forced and params.cap is not None and price > params.cap:
+                        ordinary_exception = (not before_goal or baseline_on) and (
+                            owed or needs_anchor or (occupied and amount < comfort)
+                        )
+                        if not ordinary_exception and not (before_goal and override_cap):
+                            continue
                     if (
                         owed
                         and not forced
@@ -255,6 +278,7 @@ def _choose(steps, params, policy, f, ready, due, initial):
                         and amount >= ready
                         and f.capacity - stored < quarter_kwh
                         and later_minutes >= owed
+                        and not needs_goal
                     ):
                         continue
                     amount += energy
@@ -269,8 +293,16 @@ def _choose(steps, params, policy, f, ready, due, initial):
                 if remaining and s.end >= midnight:
                     value += remaining * 100
                     remaining = 0
-                if needs_anchor and not hit and s.end >= deadline:
+                if needs_anchor and not hit and s.end >= calibration_end:
                     value += 100 * max(0, f.capacity + draw / 30 - amount)
+                if goal_here:
+                    _, goal_hours, goal_loss = checkpoint
+                    at_deadline = _balance(
+                        f.capacity, stored, goal_loss, goal_hours * draw if on else 0
+                    )
+                    missing = max(0, goal - at_deadline)
+                    if missing < 1e-8:
+                        missing = 0.0
                 amount = min(f.capacity, max(0, amount))
                 if occupied:
                     value += hours * (
@@ -278,8 +310,14 @@ def _choose(steps, params, policy, f, ready, due, initial):
                         + _BUFFER_COST * max(0, ready - amount)
                     )
                 key = (round(amount * bins_per_kwh), on, hit and calibrate, round(remaining, 3))
-                if key not in next_paths or value < next_paths[key][0]:
-                    next_paths[key] = (value, amount, remaining, mask | (int(on) << index))
+                # Once measured, the deadline deficit takes precedence over cost.
+                previous = next_paths.get(key)
+                if (
+                    previous is None
+                    or missing < previous[4]
+                    or (missing == previous[4] and value < previous[0])
+                ):
+                    next_paths[key] = (value, amount, remaining, mask | (int(on) << index), missing)
         paths = next_paths
     # Give usable heat remaining at the horizon a conservative replacement
     # value. Avoid draining at the edge or buying a whole tank at the last tick.
@@ -287,17 +325,62 @@ def _choose(steps, params, policy, f, ready, due, initial):
     replacement = max(0, prices[len(prices) // 4]) if prices else 0
 
     def final(path):
-        value, amount, owed, _ = path
+        value, amount, owed, _, missing = path
         # Credit additional stored heat only at a discount to the cheaper
         # quartile, leaving headroom when another cheap window is likely.
         credit = min(amount, ready) + 0.75 * max(0, min(amount, full) - ready)
-        return value + owed * 100 - replacement * credit
+        return missing, value + owed * 100 - replacement * credit
 
     return min(paths.values(), key=final)[3]
 
 
-def evaluate(f: Forecast, slots, params, policy, now, boost_until=None):
-    """Plan directly from the tank balance. Delivered time only offsets daily service."""
+def _balance(capacity, stored, loss, heated):
+    return min(capacity, max(0, stored - loss + heated))
+
+
+def _checkpoint(steps, f, deadline):
+    if deadline is None or not any(step.cost is not None for step in steps):
+        return None
+    for index, step in enumerate(steps):
+        if step.start <= deadline <= step.end:
+            return (
+                index,
+                (deadline - step.start).total_seconds() / 3600,
+                f.loss_at(deadline) - f.loss_at(step.start),
+            )
+    return None
+
+
+def _at_checkpoint(steps, checkpoint, mask, capacity, initial, draw):
+    """Measure stored heat and energized minutes through a deadline."""
+    stop, hours, loss = checkpoint
+    stored = initial
+    heated_hours = 0
+    for index in range(stop + 1):
+        step = steps[index]
+        duration = hours if index == stop else step.hours
+        heated = duration if mask & (1 << index) else 0
+        heated_hours += heated
+        stored = _balance(capacity, stored, loss if index == stop else step.loss, heated * draw)
+    return stored, heated_hours * 60
+
+
+def evaluate(
+    f: Forecast,
+    slots,
+    params,
+    policy,
+    now,
+    boost_until=None,
+    *,
+    deadline: datetime | None = None,
+    charge_pct: float | None = None,
+    required_minutes: float | None = None,
+    override_cap: bool = False,
+    allow_current: bool = False,
+    baseline_periods: list[engine.Period] | None = None,
+):
+    """Plan the tank balance, with an optional stored heat goal by a deadline."""
     steps = list(_steps(f, slots, params, now, boost_until))
     unit = f.capacity / 100
     ready = min(
@@ -306,7 +389,67 @@ def evaluate(f: Forecast, slots, params, policy, now, boost_until=None):
     )
     due = f.generated + timedelta(hours=24 * policy.calibration_days - f.anchor_age)
     stored = max(0, f.charge * unit - f.loss_at(now))
-    mask = _choose(steps, params, policy, f, ready, due, stored)
+    if baseline_periods is None:
+        mask = _choose(steps, params, policy, f, ready, due, stored)
+    else:
+        # The coordinator already solved the ordinary plan on this snapshot.
+        # Reconstruct the step selections to avoid repeating the same search.
+        mask = sum(
+            1 << i
+            for i, step in enumerate(steps)
+            if any(p.start <= step.start < p.end for p in baseline_periods)
+        )
+    checkpoint = _checkpoint(steps, f, deadline)
+    deadline_info = {}
+    if deadline is not None:
+        deadline_info = {
+            "deadline_pct": None,
+            "deadline_minutes": None,
+            "deadline_baseline_pct": None,
+            "deadline_baseline_minutes": None,
+            "deadline_shortfall_minutes": None,
+        }
+    if checkpoint is not None:
+        base_charge, base_minutes = _at_checkpoint(
+            steps, checkpoint, mask, f.capacity, stored, params.draw_kw
+        )
+        goal = None
+        if charge_pct is not None:
+            goal = charge_pct * unit
+        elif required_minutes is not None:
+            # Convert additional service to useful heat. A thermostat already at
+            # capacity cannot deliver further heat from longer relay-on time.
+            extra = max(0, required_minutes - base_minutes)
+            goal = min(f.capacity, base_charge + extra * params.draw_kw / 60)
+        if goal is not None and goal > base_charge + 1e-8 and deadline > now:
+            mask = _choose(
+                steps,
+                params,
+                policy,
+                f,
+                ready,
+                due,
+                stored,
+                checkpoint=checkpoint,
+                goal=goal,
+                baseline=mask,
+                override_cap=override_cap,
+                allow_current=allow_current,
+            )
+        at_deadline, deadline_minutes = _at_checkpoint(
+            steps, checkpoint, mask, f.capacity, stored, params.draw_kw
+        )
+        deadline_info.update(
+            deadline_pct=round(at_deadline / unit, 3),
+            deadline_minutes=deadline_minutes,
+            deadline_baseline_pct=round(base_charge / unit, 3),
+            deadline_baseline_minutes=base_minutes,
+            deadline_shortfall_minutes=(
+                round(max(0, goal - at_deadline) * 60 / params.draw_kw, 3)
+                if goal is not None
+                else None
+            ),
+        )
     points = []
     periods = []
     low = stored
@@ -325,7 +468,7 @@ def evaluate(f: Forecast, slots, params, policy, now, boost_until=None):
             low = min(low, stored)
         if on:
             periods.append(engine.Period(s.start, s.end, s.source, s.cost))
-        stored = max(0, min(f.capacity, stored - s.loss + (s.hours * params.draw_kw if on else 0)))
+        stored = _balance(f.capacity, stored, s.loss, s.hours * params.draw_kw if on else 0)
         if f.occupied_at(s.end):
             shortfall = max(shortfall, policy.comfort_pct * unit - stored)
     points.append(
@@ -367,6 +510,7 @@ def evaluate(f: Forecast, slots, params, policy, now, boost_until=None):
         "projected_low_pct": round(low / unit, 1),
         "reason": reason,
         "next_deadline": None,
+        **deadline_info,
         "calibration_due": due.isoformat(),
         "shortfall_minutes": round(shortfall * 60 / params.draw_kw, 1),
         "explanation": {

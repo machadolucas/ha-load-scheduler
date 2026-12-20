@@ -44,6 +44,7 @@ solar entity ─┘ solar_source + baseline → excess ───┤
 | `divert.py` | Pure real-time divert decision: predicted interval-close net, load-aware engage/shed, priority-preserving | no |
 | `units.py` | Pure power-unit normalisation (`power_to_watts`) for feedback sensors vs the W idle threshold | no |
 | `competing.py` | Pure competing-controller verdict: burst / same-local-time recurrence over a decaying 7-day log of foreign flips | no |
+| `scheduled.py` | One-shot requests, runtime accounting, incremental quarter selection and previews | no |
 | `boost.py` | Pure relative boost-end calculation and bounds | no |
 | `coordinator.py` | Read sources, allocate solar by priority, run engine per load, repairs, statistics baseline | yes |
 | `relay_binding.py` | Check ownership across hubs, follow renames and release removed loads | yes |
@@ -299,3 +300,29 @@ the count on each side and the affordable slots in the exception group.
 This permits trading expensive quarters without extending the exemption.
 The resulting periods carry only effective electricity prices. Real-time
 temperature, boost, solar diversion and manual ownership rules are unchanged.
+
+## One-shot service
+
+The coordinator takes a snapshot of ordinary periods, optional immediate
+boost, allocated solar, prices and tank inputs for each load. A preview uses
+only those inputs. Committed requests live in the per-load Store and follow
+the same relay identity checks as immediate boosts. The sensor and calendar
+describe the union of runs. The actuator receives one plan.
+
+A runtime request fixes a total through its deadline equal to the original
+plan inside that window plus the requested minutes. Heating since acceptance
+counts once, including manual and immediate operation. Recorder measurement
+spans midnight and uses the ordinary feedback/relay fallback. Explicit daily
+counters accumulate observed deltas. During history outages, live readings
+can only confirm the observed part of a run. Replanning subtracts both
+delivered minutes and remaining ordinary coverage. An incremental search
+minimizes effective energy cost plus starts around fixed runs.
+
+With a tank forecast the same balance solver evaluates the ordinary trajectory
+and a deadline checkpoint. A runtime request raises projected stored energy
+by the remaining extra heat, bounded by capacity. A percentage request sets
+an absolute goal. Only energy up to the checkpoint counts, even when the
+purchased quarter finishes later. Duration and charge are estimates, subject
+to hot-water use, thermostat limits and available prices. An uncovered tank
+deadline waits for forecast coverage. The usual minimum service, emergency
+and calibration rules remain in the model.

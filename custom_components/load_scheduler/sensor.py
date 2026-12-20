@@ -20,6 +20,7 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.util import dt as dt_util
 
+from . import scheduled
 from .const import CONF_BUY_PRICE_ENTITY, SUBENTRY_TYPE_LOAD
 from .coordinator import LoadSchedulerConfigEntry
 from .engine import effective_cost
@@ -80,6 +81,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
     # list and the static config summary would bloat every recorded row.
     _unrecorded_attributes = frozenset(
         {
+            "scheduled_boost",
             "periods",
             "config",
             "rationale",
@@ -134,6 +136,9 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
             )
         return {
             **self.coordinator.actuator.decision_attributes(self._subentry_id),
+            "scheduled_boost": plan.scheduled_boost,
+            "scheduled_boost_supported": static["scheduled_boost_supported"],
+            "scheduled_charge_supported": plan.charge_supported,
             "periods": static["periods"],
             **({"reserve": plan.reserve} if plan.reserve else {}),
             "running": active is not None,
@@ -179,6 +184,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
         """The plan-/config-derived attributes, which only change with the plan."""
         cfg = self.coordinator.load_config(self._subentry_id)
         return {
+            "scheduled_boost_supported": scheduled.supported(cfg),
             "periods": [
                 {
                     "start": dt_util.as_local(p.start).isoformat(),
@@ -186,6 +192,11 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
                     "source": str(p.source),
                     "avg_cost": round(p.avg_cost, 5) if p.avg_cost is not None else None,
                     "est_cost": p.estimated_cost(cfg.draw_kw),
+                    **(
+                        {"scheduled_boost_minutes": mins}
+                        if (mins := scheduled.marked_minutes(plan.scheduled_boost, p))
+                        else {}
+                    ),
                 }
                 for p in plan.periods
             ],
