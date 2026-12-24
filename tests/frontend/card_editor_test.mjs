@@ -1159,5 +1159,51 @@ console.log("compact schedule layout and interaction");
   }
 }
 
+console.log("a run in progress");
+{
+  // The sensor keeps the real start of a run, so the card works out what is left.
+  const card = new (registry.get("load-scheduler-card"))();
+  const id = "sensor.a_schedule";
+  const h = deviceHass(90);
+  const oldNow = Date.now;
+  Date.now = () => Date.UTC(2026, 3, 5, 12);
+  h.locale = { language:"en-GB", time_zone:"server", time_format:"24" };
+  h.config = { currency:"EUR", time_zone:"UTC" };
+  card.isConnected = false;
+  card.setConfig({entities:[{entity:id,name:"Load"}]});
+  card._loadHistory = () => {};
+  card._timelineHtml = () => "";
+  const base = h.states[id].attributes;
+  const run = { start:"2026-04-05T11:00:00Z", end:"2026-04-05T14:00:00Z", source:"grid", avg_cost:0.1, est_cost:0.4 };
+  const apply = attrs => { card.hass = withState(h,id,{state:run.start, attributes:{
+    ...base, decision_rule:"schedule", observed_state:"on", requested_state:"on", delivered_minutes:60,
+    remaining_minutes:120, periods:[run], est_cost:0.4, scheduled_minutes:120, ...attrs}}); };
+  const action = (name,extra={}) => card._onClick({
+    target:{closest:sel => sel==="[data-action]" ? {dataset:{action:name,entity:id,...extra}} : null},
+    stopPropagation(){},
+  });
+  const html = () => card._root.innerHTML.split("</style>").pop();
+  try {
+    apply({});
+    action("select");
+    check(html().includes("Now") && html().includes('class="duration">2h</span>') && html().includes("2h total") &&
+      !html().includes(">3h<"), "shows the two hours that are left, not the three of the whole run");
+    const key = `${Date.parse(run.start)}/${Date.parse(run.end)}`;
+    action("period", {period:key});
+    check(html().includes("Est. €0.40"), "opens the details of the run");
+    Date.now = () => Date.UTC(2026, 3, 5, 12, 5);
+    apply({scheduled_minutes:115, est_cost:0.38, periods:[{...run, est_cost:0.38}]});
+    check(html().includes("Est. €0.38") && html().includes('class="duration">1h55</span>'),
+      "the details stay open through a replan");
+    apply({config:{...base.config, mode:"informational", controlled_entity:null}});
+    check(html().includes('class="duration">3h</span>'), "a suggestion shows the length of the whole cycle");
+    apply({periods:[], decision_rule:"idle", requested_state:"off", observed_state:"off", target_minutes:180,
+      remaining_minutes:3, rationale:{skip_reason:"already_satisfied"}});
+    check(html().includes("Target met"), "a leftover of a few minutes counts as met");
+  } finally {
+    Date.now = oldNow;
+  }
+}
+
 console.log(failures ? `\n${failures} failure(s)` : "\nall checks passed");
 process.exit(failures ? 1 : 0);

@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import cache
@@ -45,6 +45,12 @@ TAIL_DEADBAND_MINUTES = 5.0
 # Picks closer than this are one run. Nothing should produce such a gap any
 # more, but a hole of seconds is never worth an off/on cycle of the relay.
 _MERGE_GAP_SECONDS = 60.0
+# How much a new plan must save before it replaces the current one, in euros. Prices
+# and needs move a little all the time, and two nearly equal options then trade
+# places back and forth. A small load goes by a share of its own bill: two cents can
+# be all that a floor costs in a day.
+KEEP_PLAN_EUR = 0.02
+KEEP_PLAN_SHARE = 0.05
 
 
 class ScheduleMode(StrEnum):
@@ -165,6 +171,9 @@ class LoadParams:
     allowed_starts: frozenset[datetime] | None = None
     # Planning preference in euros per start, excluded from billed energy.
     split_cost: float = 0.0
+    # The window ends a fixed time from now rather than at a set hour. For display
+    # only: such an end moves with every replan and says nothing.
+    window_rolls: bool = False
 
 
 def effective_cost(slot: Slot, draw_kw: float | None, solar_enabled: bool) -> float:
@@ -1188,6 +1197,145 @@ def compute_plan(slots: list[Slot], params: LoadParams) -> list[Period]:
             gap_cost=gap_cost,
         )
     return periods
+
+
+def replan(current: list[Period], slots: list[Slot], params: LoadParams) -> list[Period]:
+    """:func:`compute_plan`, staying with the ``current`` plan if that is as good."""
+    return keep_plan(current, compute_plan(slots, params), slots, params)
+
+
+@dataclass(frozen=True)
+class _Job:
+    """What a plan does and costs under the current prices, for comparing two plans."""
+
+    periods: list[Period]
+    minutes: float  # the quarter in progress counts whole, as in the planner
+    in_time: float  # of which before the floor's deadline
+    over_cap: float
+    energy: float  # euros
+    starts: float  # euros, the planning cost of every start
+
+
+def _job(periods: list[Period], slots: list[Slot], params: LoadParams) -> _Job | None:
+    """Measure ``periods``, or ``None`` when a part of them has no price."""
+    win = _window_slots(slots, params.window)
+    start = params.window[0].astimezone(UTC)
+    kw = params.draw_kw
+    kw = kw if kw is not None and math.isfinite(kw) and kw > 0 else 1.0
+    priced: list[Period] = []
+    minutes = in_time = over_cap = energy = 0.0
+    for period in periods:
+        picks = []
+        for slot in win:
+            a, b = max(slot.start, period.start), min(slot.end, period.end)
+            if a < b:
+                cost = effective_cost(slot, params.draw_kw, params.solar_enabled)
+                source = _slot_source(slot, params.draw_kw, params.solar_enabled)
+                picks.append(_Pick(a, b, cost, source))
+        if abs(sum(pick.minutes for pick in picks) - period.minutes) > _EPS:
+            return None
+        for pick in picks:
+            credit = pick.minutes
+            if pick.start == start:
+                credit += start.minute % QUANTUM_MINUTES + start.second / 60
+                credit += start.microsecond / 60_000_000
+            minutes += credit
+            energy += pick.cost * kw * credit / 60
+            if params.min_service_by is None or pick.end <= params.min_service_by:
+                in_time += credit
+            if params.cap is not None and pick.cost > params.cap + _EPS:
+                over_cap += credit
+        priced.extend(_merge(picks))
+    starts = len(priced)
+    if priced and params.running_minutes > _EPS and priced[0].start == start:
+        starts -= 1
+    return _Job(priced, minutes, in_time, over_cap, energy, starts * params.split_cost)
+
+
+def keep_plan(
+    current: list[Period], planned: list[Period], slots: list[Slot], params: LoadParams
+) -> list[Period]:
+    """What is left of the ``current`` plan, unless ``planned`` is clearly better.
+
+    Near-equal options would otherwise trade places with every small change of
+    the input. Only a plan that still does the same job is kept: as many minutes,
+    as many of them before the floor's deadline and no more above the cap. Its
+    cost is measured with today's prices, so what is given up never exceeds
+    ``KEEP_PLAN_EUR``, however often it is kept.
+
+    Loads with a minimum run or off time are always planned afresh: their planner
+    shapes whole runs, and what is left of one may no longer be a legal run.
+    """
+    if not current or not planned or params.min_run_minutes > 0 or params.min_off_minutes > 0:
+        return planned
+    start, end = (t.astimezone(UTC) for t in params.window)
+    if params.mode is ScheduleMode.NON_SEQUENTIAL:
+        left = [
+            replace(p, start=max(p.start, start), end=min(p.end, end))
+            for p in current
+            if p.end > start and p.start < end
+        ]
+        if (
+            left
+            and left[0].start == start
+            and params.running_minutes <= _EPS
+            and start.minute % QUANTUM_MINUTES + start.second / 60 > TAIL_DEADBAND_MINUTES
+        ):
+            # It should be running and isn't, and most of this quarter is gone.
+            return planned
+    else:
+        left = _cycles_ahead(current, start, params)
+        if (
+            not left
+            or left[-1].end > end
+            or sorted(round(p.minutes, 3) for p in left)
+            != sorted(round(p.minutes, 3) for p in planned)
+        ):
+            return planned
+    mine, best = _job(left, slots, params), _job(planned, slots, params)
+    if not mine or not mine.periods or best is None:
+        return planned
+    if (
+        params.mode is not ScheduleMode.NON_SEQUENTIAL
+        and params.cap is not None
+        and any(p.avg_cost is None or p.avg_cost > params.cap + _EPS for p in mine.periods)
+    ):
+        return planned  # the cap counts for the average of a cycle
+    floor = params.min_service_minutes
+    saving = mine.energy + mine.starts - best.energy - best.starts
+    if (
+        abs(mine.minutes - best.minutes) >= TAIL_DEADBAND_MINUTES
+        or min(mine.in_time, floor) < min(best.in_time, floor) - TAIL_DEADBAND_MINUTES
+        or mine.over_cap > best.over_cap + _EPS
+        or saving > min(KEEP_PLAN_EUR, KEEP_PLAN_SHARE * abs(best.energy)) + _EPS
+    ):
+        return planned
+    return mine.periods
+
+
+def _cycles_ahead(current: list[Period], start: datetime, params: LoadParams) -> list[Period]:
+    """The planned cycles, if each can still run in full from its own start.
+
+    One whose time has just come begins now: the relay needs a moment to answer,
+    and giving up the plan in that moment would switch the load on and off again.
+    """
+    cycles = sorted(current, key=lambda p: p.start)
+    late = (start - cycles[0].start).total_seconds() / 60
+    if params.stopped_minutes is not None and (
+        params.stopped_minutes + max(0.0, -late) < params.min_separation_minutes - _EPS
+    ):
+        return []  # a stop the plan didn't foresee: the pause after it isn't over
+    if late > _EPS:
+        if params.running_minutes > _EPS or late > TAIL_DEADBAND_MINUTES:
+            return []
+        first = replace(cycles[0], start=start, end=cycles[0].end + (start - cycles[0].start))
+        if (
+            len(cycles) > 1
+            and first.end + timedelta(minutes=params.min_separation_minutes) > cycles[1].start
+        ):
+            return []
+        cycles[0] = first
+    return cycles
 
 
 def _interval_cost(

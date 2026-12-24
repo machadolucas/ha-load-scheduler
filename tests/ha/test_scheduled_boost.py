@@ -194,13 +194,8 @@ async def test_recorder_overlap_survives_reload(hass, freezer, monkeypatch):
             values = [(NOW - timedelta(minutes=1), "3000"), (NOW + timedelta(minutes=30), "0")]
         return {entity_id: [SimpleNamespace(state=v, last_changed=t) for t, v in values]}
 
-    async def execute(fn):
-        return fn()
-
     monkeypatch.setattr(history, "state_changes_during_period", rows)
-    monkeypatch.setattr(
-        recorder, "get_instance", lambda h: SimpleNamespace(async_add_executor_job=execute)
-    )
+    monkeypatch.setattr(recorder, "get_instance", lambda hass: hass)
     freezer.move_to(NOW + timedelta(hours=11))
     await entry.runtime_data.async_refresh()
     assert attrs()["scheduled_boost"]["remaining_minutes"] == 30

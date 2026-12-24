@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 
 from .engine import (
+    TAIL_DEADBAND_MINUTES,
     LoadParams,
     Period,
     RunSource,
@@ -110,6 +111,8 @@ class PlanRationale:
     min_service_by: datetime | None = None
     # Coordinator-only: a manual boost is forcing the load on right now.
     boost: bool = False
+    # ``window_end`` is a horizon that moves with the clock, not a set hour.
+    window_rolls: bool = False
 
 
 def explain(
@@ -153,6 +156,7 @@ def explain(
         solar_excess_kwh=solar_excess_kwh,
         solar_minutes=solar_minutes,
         min_service_by=params.min_service_by,
+        window_rolls=params.window_rolls,
     )
 
 
@@ -164,12 +168,13 @@ def _skip_reason(params: LoadParams, periods: list[Period], candidates: list[Slo
     # the *remaining* amounts (delivered-today subtracted in build_load_params),
     # so a non-positive target means the day's work is done. A load with no
     # target at all (pure solar/temp comfort-shed) also lands here; the card
-    # distinguishes the two from its config.
-    if max(params.target_minutes, params.min_service_minutes) <= _EPS:
+    # distinguishes the two from its config. So does a leftover the engine never
+    # buys a quarter for: calling that a price problem was just wrong.
+    remaining = max(params.target_minutes, params.min_service_minutes)
+    if remaining < TAIL_DEADBAND_MINUTES - _EPS:
         return SKIP_ALREADY_SATISFIED
     if not candidates:
         return SKIP_NO_SLOTS
-    remaining = max(params.target_minutes, params.min_service_minutes)
     if (
         params.mode is ScheduleMode.NON_SEQUENTIAL
         and params.min_service_minutes <= _EPS

@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from custom_components.load_scheduler.engine import ScheduleMode
 from custom_components.load_scheduler.models import LoadConfig, build_load_params
 
@@ -230,3 +232,87 @@ def test_horizon_is_real_hours_across_dst():
     now = datetime(2026, 10, 24, 12, 0, tzinfo=helsinki)  # the 25h day follows
     start, end = build_load_params(cfg, now, target_minutes=60).window
     assert end.astimezone(UTC) - start.astimezone(UTC) == timedelta(hours=24)
+
+
+# ── a cycle that no longer fits, and suggestions for "now" ───────────────────
+
+HELSINKI = ZoneInfo("Europe/Helsinki")
+DISHWASHER = {
+    "name": "Dishwasher",
+    "mode": "informational",
+    "target_minutes": 180,
+    "earliest": "16:00:00",
+    "deadline": "12:00:00",
+}
+
+
+def _window(now: datetime, config: dict | None = None, **options) -> list[str]:
+    cfg = LoadConfig.from_subentry({**DISHWASHER, **(config or {})})
+    params = build_load_params(cfg, now, cfg.target_minutes, **options)
+    return [t.astimezone(HELSINKI).strftime("%d %H:%M") for t in params.window]
+
+
+@pytest.mark.parametrize(
+    ("clock", "expected"),
+    [
+        (time(8, 30), ["24 08:30", "24 12:00"]),
+        (time(9, 0), ["24 09:00", "24 12:00"]),  # just fits
+        (time(9, 15), ["24 16:00", "25 12:00"]),
+        (time(11, 59), ["24 16:00", "25 12:00"]),
+        (time(12, 0), ["24 16:00", "25 12:00"]),
+    ],
+)
+def test_a_cycle_that_no_longer_fits_uses_the_next_window(clock, expected):
+    """From 09:15 to noon there was no suggestion at all."""
+    now = datetime.combine(datetime(2026, 12, 24), clock, tzinfo=HELSINKI)
+    assert _window(now) == expected
+
+
+def test_the_daily_minimum_is_still_served_in_the_open_window():
+    """Two of three hours are gone. The cycle doesn't fit any more, its minimum does."""
+    config = {"mode": "sequential", "min_service_minutes": 60, "earliest": "06:00:00"}
+    now = datetime(2026, 12, 24, 10, 0, tzinfo=HELSINKI)
+    assert _window(now, config) == ["24 10:00", "24 12:00"]
+    assert _window(now, config, delivered_minutes=60.0) == ["24 10:00", "24 12:00"]
+    assert _window(now + timedelta(minutes=75), config) == ["25 06:00", "25 12:00"]
+    # Not when a legal run is longer than what is left.
+    assert _window(now, {**config, "min_run_minutes": 150}) == ["25 06:00", "25 12:00"]
+
+
+def test_the_next_window_follows_the_clock_across_dst():
+    now = datetime(2027, 3, 27, 10, 0, tzinfo=HELSINKI)  # the clocks change that night
+    assert _window(now) == ["27 16:00", "28 12:00"]
+
+
+def test_the_next_window_ends_with_the_horizon():
+    now = datetime(2026, 12, 24, 10, 0, tzinfo=HELSINKI)
+    assert _window(now, {"horizon_hours": 12}) == ["24 16:00", "24 22:00"]
+    # Too short there as well: stay with the window that is open.
+    assert _window(now, {"horizon_hours": 8}) == ["24 10:00", "24 12:00"]
+
+
+@pytest.mark.parametrize(
+    ("config", "options"),
+    [
+        ({"target_minutes": 1300}, {}),  # fits in no window
+        ({"deadline": None}, {}),
+        ({"mode": "non_sequential"}, {}),  # can run in pieces
+        ({"mode": "sequential"}, {"running_minutes": 90.0}),  # is at it
+        ({"mode": "sequential"}, {"delivered_minutes": 180.0}),  # is done
+        ({"mode": "sequential"}, {"delivered_minutes": 90.0}),  # the rest fits
+    ],
+)
+def test_the_open_window_stays_otherwise(config, options):
+    now = datetime(2026, 12, 24, 10, 0, tzinfo=HELSINKI)
+    assert _window(now, config, **options)[0] in ("24 10:00", "24 16:00")
+    if config.get("deadline", "") is not None:
+        assert _window(now, config, **options) == ["24 10:00", "24 12:00"]
+
+
+def test_a_suggestion_for_now_starts_with_the_quarter_in_progress():
+    """It is not driven, so "now" would only make it move with every replan."""
+    now = datetime(2026, 12, 24, 17, 8, 30, tzinfo=HELSINKI)
+    assert _window(now)[0] == "24 17:00"
+    assert _window(now, {"earliest": "17:05:00"})[0] == "24 17:05"
+    assert _window(now, {"earliest": None})[0] == "24 17:00"
+    assert _window(now, {"mode": "sequential"})[0] == "24 17:08"

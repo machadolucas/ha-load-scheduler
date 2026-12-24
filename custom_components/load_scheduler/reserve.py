@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -70,6 +71,25 @@ class Forecast:
                 return previous + (loss - previous) * max(0, (when - start) / (end - start))
             start, previous = end, loss
         return previous
+
+
+def problem(data, target: str | None, now: datetime) -> str:
+    """Why :func:`parse` rejects ``data``, in words for the user."""
+    if not isinstance(data, Mapping):
+        return "the sensor holds no tank forecast"
+    if data.get("version") != 2:
+        return f"its format (version {data.get('version')}) is not supported"
+    if data.get("target_entity") != target:
+        return f"it was made for {data.get('target_entity')}, not for {target}"
+    try:
+        age = (now - _instant(data["generated_at"])).total_seconds()
+    except ValueError, KeyError, TypeError, OverflowError:
+        return "it has no valid time"
+    if not -60 <= age <= 300:
+        return f"it is {round(age / 60)} minutes old"
+    if data.get("quality") not in ("normal", "degraded"):
+        return f"the tank level is not reliable ({data.get('quality')})"
+    return "it holds invalid values"
 
 
 def parse(data, target: str | None, now: datetime) -> Forecast | None:
@@ -190,13 +210,19 @@ def _choose(
     baseline=0,
     override_cap=False,
     allow_current=False,
-):
+    follow=(),
+) -> tuple[int, float]:
     """Shortest path over time, stored kWh, relay state and calibration.
 
     Group nearby energy levels at a fraction of a purchased quarter.
     Coarse grouping can hide useful energy left after thermostat clipping.
     Keep the actual energy (including clipped starts and thermostat saturation)
-    on each path. The bit mask reconstructs the one winning schedule.
+    on each path. The bit mask reconstructs the one winning schedule; its score
+    comes with it, in euros including the penalties.
+
+    ``follow`` holds the relay state wanted for the first intervals. The rules
+    still win: emergency heat starts, and an interval that is no longer allowed
+    (full tank, price limit) stays off. The rest is chosen freely.
     """
     draw = params.draw_kw
     bins_per_kwh = 4 * policy.tank_steps_per_quarter / draw
@@ -254,7 +280,15 @@ def _choose(
             urgent = occupied and stored <= emergency
             forced = s.forced or urgent
             needs_anchor = calibrate and not calibrated
-            for on in (True,) if forced else (False, True):
+            wanted = follow[index] if index < len(follow) else None
+            options: tuple[bool, ...]
+            if forced:
+                options = (True,)
+            elif wanted is None:
+                options = (False, True)
+            else:
+                options = (True, False) if wanted else (False,)
+            for on in options:
                 amount = stored - s.loss
                 value = score
                 remaining = owed
@@ -318,6 +352,8 @@ def _choose(
                     or (missing == previous[4] and value < previous[0])
                 ):
                     next_paths[key] = (value, amount, remaining, mask | (int(on) << index), missing)
+                if on and wanted:
+                    break
         paths = next_paths
     # Give usable heat remaining at the horizon a conservative replacement
     # value. Avoid draining at the edge or buying a whole tank at the last tick.
@@ -331,7 +367,29 @@ def _choose(
         credit = min(amount, ready) + 0.75 * max(0, min(amount, full) - ready)
         return missing, value + owed * 100 - replacement * credit
 
-    return min(paths.values(), key=final)[3]
+    best = min(paths.values(), key=final)
+    return best[3], final(best)[1]
+
+
+def _in_periods(steps, periods):
+    """Which intervals ``periods`` heat."""
+    return [any(p.start <= step.start < p.end for p in periods) for step in steps]
+
+
+def _as_mask(wanted):
+    return sum(1 << i for i, on in enumerate(wanted) if on)
+
+
+def _next_run(steps, previous):
+    """The previous plan up to the end of its current or next run.
+
+    That is what the relay and the displays depend on. Days further ahead are
+    still guesswork, and holding on to them would block better plans later on.
+    """
+    end = min((p.end for p in previous if p.end > steps[0].start), default=None)
+    if end is None:
+        return []
+    return _in_periods([step for step in steps if step.start < end], previous)
 
 
 def _balance(capacity, stored, loss, heated):
@@ -379,8 +437,13 @@ def evaluate(
     override_cap: bool = False,
     allow_current: bool = False,
     baseline_periods: list[engine.Period] | None = None,
+    previous: list[engine.Period] | None = None,
 ):
-    """Plan the tank balance, with an optional stored heat goal by a deadline."""
+    """Plan the tank balance, with an optional stored heat goal by a deadline.
+
+    The next run of the ``previous`` plan stays where it is unless moving it
+    improves the whole plan by more than ``engine.KEEP_PLAN_EUR``.
+    """
     steps = list(_steps(f, slots, params, now, boost_until))
     unit = f.capacity / 100
     ready = min(
@@ -390,15 +453,16 @@ def evaluate(
     due = f.generated + timedelta(hours=24 * policy.calibration_days - f.anchor_age)
     stored = max(0, f.charge * unit - f.loss_at(now))
     if baseline_periods is None:
-        mask = _choose(steps, params, policy, f, ready, due, stored)
+        mask, score = _choose(steps, params, policy, f, ready, due, stored)
+        follow = _next_run(steps, previous or [])
+        if any(on != bool(mask >> i & 1) for i, on in enumerate(follow)):
+            kept, kept_score = _choose(steps, params, policy, f, ready, due, stored, follow=follow)
+            if kept_score <= score + engine.KEEP_PLAN_EUR:
+                mask = kept
     else:
         # The coordinator already solved the ordinary plan on this snapshot.
         # Reconstruct the step selections to avoid repeating the same search.
-        mask = sum(
-            1 << i
-            for i, step in enumerate(steps)
-            if any(p.start <= step.start < p.end for p in baseline_periods)
-        )
+        mask = _as_mask(_in_periods(steps, baseline_periods))
     checkpoint = _checkpoint(steps, f, deadline)
     deadline_info = {}
     if deadline is not None:
@@ -422,7 +486,7 @@ def evaluate(
             extra = max(0, required_minutes - base_minutes)
             goal = min(f.capacity, base_charge + extra * params.draw_kw / 60)
         if goal is not None and goal > base_charge + 1e-8 and deadline > now:
-            mask = _choose(
+            mask, _score = _choose(
                 steps,
                 params,
                 policy,

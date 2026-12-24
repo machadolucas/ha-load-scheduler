@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.29.0 — 2026-12-24
+
+- **Start times no longer jump between nearly equal plans.** The current plan
+  stays unless another one saves about 2 cents (for a small load, 5 % of its
+  bill). Emergency heat, the daily minimum, deadlines and price limits are never
+  delayed by this.
+- **A stalled database no longer blocks planning and boosts.** They wait 10 seconds
+  for it at most. Until it answers, on-time shown by the relay and the power sensor
+  is added to the last measurement.
+- **A suggestion for the next window** when a cycle no longer fits before the
+  deadline. A dishwasher with a deadline at noon used to have none all morning.
+- **Next run** keeps its real start while the load runs. It used to be the current
+  time, stamped anew with every replan.
+- A leftover under 5 minutes counts as done instead of "No period fits all the
+  scheduling constraints".
+- New repair notice, with the reason, when a tank forecast can't be used and the
+  load falls back to its daily target.
+- About 90 % fewer database entries from the schedule sensors and the calendar.
+  They write news at once and counters every five minutes.
+  `rationale.window_start` and `window_end` are now empty when they would only
+  repeat the current time.
+- Renaming an entity no longer restarts it (required from Home Assistant 2027.11).
+- Requires Home Assistant 2026.11.
+
 ## 0.28.0 — 2026-12-20
 
 - Schedule extra runtime or a linked tank charge by a deadline. Preview

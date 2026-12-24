@@ -79,6 +79,11 @@ history; this file is the *how*. (The original approved plan,
 - The `cap` applies to sequential loads too; only min-service minutes are
   cap-exempt. `runs_per_day > 1` plans against the day's total (runs × target).
 
+- **`keep_plan` decides whether a new plan replaces the current one.** Anything
+  that must win over a steady start (a new constraint, an emergency) has to be part
+  of what it compares, or be forced while the tank planner follows the old plan.
+  Never feed it a plan that contains a boost.
+
 ## Control & safety model (do not regress)
 
 There is no policy enum — load *types* are expressed through config:
@@ -136,6 +141,12 @@ log that something this integration uses will be removed (`no_deprecated_core_us
 
 - **Anything that reads the recorder gets a test in `tests/ha/test_recorder.py`**,
   against a real database. A mocked recorder returns whatever the test expects.
+  Read it only through `_async_read_recorder`: the caller waits 10 s at most, the
+  answer is used whenever it comes (`tests/ha/test_stalled_recorder.py`; those tests
+  can't use a frozen clock).
+- **Every write of the schedule sensor is a database row.** A new attribute that
+  counts or repeats the clock belongs in `sensor._PROGRESS`
+  (`tests/ha/test_steady_plan.py` counts the writes).
 
 - The pure tests (`test_engine`/`price_source`/`windows`/`baseline`) load their
   module via `importlib`, so they run with only `pytest`. **Keep those modules
@@ -183,7 +194,8 @@ never fetched. **Use `gh release list` to see the real latest version, not
   `min_service_remaining`, `boost_until`, `solar_enabled`, `scheduled_minutes`,
   `est_cost`) and the sensor adds a flat static `config` summary plus a
   `rationale` dict (from `rationale.py` — skip reason, cap-qualifying slots,
-  solar coverage) that the diagnostic card turns into plain-English prose. The
+  solar coverage) that the diagnostic card turns into plain-English prose. Display
+  `LoadPlan.shown_periods`; `periods` is for the actuator and starts at "now". The
   bulky `periods`/`config`/`rationale` attrs are kept out of the recorder
   (`_unrecorded_attributes`).
 - The bundled card is registered in the Lovelace **resource registry** (like

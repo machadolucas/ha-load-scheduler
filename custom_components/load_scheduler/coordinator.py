@@ -15,11 +15,14 @@ controller dispatches real-time surplus.
 
 from __future__ import annotations
 
+import asyncio
 import heapq
 import logging
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
 from homeassistant.config_entries import ConfigEntry
@@ -63,8 +66,12 @@ from .const import (
     ISSUE_COMPETING_CONTROLLER,
     ISSUE_PRICE_GAP,
     ISSUE_PRICE_UNAVAILABLE,
+    ISSUE_RESERVE_UNUSABLE,
     ISSUE_UNOWNED_RUN,
+    LOAD_ISSUES,
     PRICE_DROPOUT_GRACE_S,
+    RECORDER_TIMEOUT_S,
+    RESERVE_GRACE_S,
     UNOWNED_RUN_HOURS,
     UPDATE_INTERVAL_MINUTES,
     UPDATE_TICK_SECOND,
@@ -227,14 +234,31 @@ class LoadPlan:
     scheduled_boost: dict | None = None
     charge_supported: bool = False
     daily_progress: dict[str, float | None] = field(default_factory=dict)
+    # The plan before boosts and one-shot goals. The next replan stays with it
+    # unless another one is clearly better; empty when there is nothing to keep.
+    ordinary: list[Period] = field(default_factory=list, repr=False)
+    # When the run in progress really began. Every replan starts at "now", so the
+    # first period itself only holds what is left of that run.
+    run_start: datetime | None = None
 
     def active_period(self, when: datetime) -> Period | None:
         """The period containing ``when`` (UTC), if any."""
         return next((p for p in self.periods if p.start <= when < p.end), None)
 
+    @property
+    def shown_periods(self) -> list[Period]:
+        """The periods to display: a run in progress keeps its real start."""
+        if self.run_start is None or not self.periods:
+            return self.periods
+        first = min(self.periods, key=lambda p: p.start)
+        return [
+            replace(p, start=min(p.start, self.run_start)) if p is first else p
+            for p in self.periods
+        ]
+
     def next_period(self, when: datetime) -> Period | None:
-        """The earliest period starting at/after ``when`` (UTC), if any."""
-        upcoming = [p for p in self.periods if p.end > when]
+        """The run in progress at ``when`` (UTC), else the next one, if any."""
+        upcoming = [p for p in self.shown_periods if p.end > when]
         return min(upcoming, key=lambda p: p.start) if upcoming else None
 
 
@@ -276,11 +300,19 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         # midnight, or the first refreshes of a new day plan against yesterday.
         self._delivered_day: date | None = None
         # Last good reading of each explicit delivered sensor, with its local
-        # date, so a brief dropout doesn't re-plan the whole target.
-        self._delivered_last: dict[str, tuple[object, float]] = {}
+        # date, so a dropout doesn't re-plan the whole target.
+        self._delivered_last: dict[str, tuple[date, float]] = {}
+        # While a load's measurement stands still: the minutes its states have shown
+        # since, and until when. Without them every replan would owe the same rest
+        # again, and a load running at a flat price would never stop.
+        self._delivered_live: dict[str, tuple[float, datetime]] = {}
         # Source-parse failures already warned about (logged on transition only,
         # like the price gap), keyed by a short source label.
         self._source_errors: set[str] = set()
+        # Reads the recorder hasn't answered yet, by name.
+        self._recorder_reads: dict[str, asyncio.Future] = {}
+        # Since when a load's tank forecast has been unusable, by subentry_id.
+        self._reserve_failing: dict[str, datetime] = {}
         self._config_cache: dict[str, tuple[object, LoadConfig]] = {}
         self._keep_on_price_cache: tuple[object, list[price_source.ForecastSlot]] | None = None
         # Last usable price slots and when they were read, to ride out a brief
@@ -612,6 +644,39 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         )
 
     @callback
+    def _update_reserve_issue(
+        self, subentry_id: str, cfg: LoadConfig, plan: LoadPlan, now_utc: datetime
+    ) -> None:
+        """Say so when a load no longer follows its tank forecast.
+
+        It then heats by its daily fallback target, which looks like a normal plan:
+        nothing else tells that the stored heat is being ignored.
+        """
+        issue_id = f"{ISSUE_RESERVE_UNUSABLE}_{subentry_id}"
+        problem = (plan.reserve or {}).get("problem")
+        if problem is None:
+            self._reserve_failing.pop(subentry_id, None)
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        since = self._reserve_failing.setdefault(subentry_id, now_utc)
+        if now_utc - since < timedelta(seconds=RESERVE_GRACE_S):
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_RESERVE_UNUSABLE,
+            translation_placeholders={
+                "name": self.config_entry.subentries[subentry_id].title,
+                "entity": cfg.reserve_entity or "",
+                "problem": problem,
+                "since": dt_util.as_local(since).strftime("%Y-%m-%d %H:%M"),
+            },
+        )
+
+    @callback
     def _refresh_competing_issues(self) -> None:
         """Re-assess every load's foreign-change log on the periodic tick.
 
@@ -621,12 +686,10 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         """
         for subentry_id in list(self.foreign_log):
             if subentry_id not in self.config_entry.subentries:
-                # Load removed: forget its history and the issue it left behind.
+                # Load removed: forget its history and the issues it left behind.
                 del self.foreign_log[subentry_id]
-                ir.async_delete_issue(
-                    self.hass, DOMAIN, f"{ISSUE_COMPETING_CONTROLLER}_{subentry_id}"
-                )
-                ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_UNOWNED_RUN}_{subentry_id}")
+                for issue in LOAD_ISSUES:
+                    ir.async_delete_issue(self.hass, DOMAIN, f"{issue}_{subentry_id}")
                 continue
             self.foreign_log[subentry_id] = competing.prune(
                 self.foreign_log[subentry_id], dt_util.utcnow()
@@ -973,6 +1036,40 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             return self._baseline_profile.get(hour, self._baseline_kw)
         return self._baseline_kw
 
+    async def _async_read_recorder[T](
+        self, name: str, read: Callable[[], T], use: Callable[[T], None]
+    ) -> None:
+        """Run one history read and ``use`` its answer; wait RECORDER_TIMEOUT_S at most.
+
+        After that the caller plans without it, but the answer is still used when it
+        comes: a database that is merely slow would never be heard otherwise. A read
+        that hangs can't be stopped. Until it returns, the next one of the same name
+        isn't started either: a stalled database would collect threads.
+        """
+        from homeassistant.components.recorder import get_instance
+
+        earlier = self._recorder_reads.get(name)
+        if earlier is not None and not earlier.done():
+            raise TimeoutError(f"the previous {name} read has not returned yet")
+        job = get_instance(self.hass).async_add_executor_job(read)
+        self._recorder_reads[name] = job
+        try:
+            await asyncio.wait({job}, timeout=RECORDER_TIMEOUT_S)  # doesn't cancel the job
+            if not job.done():
+                raise TimeoutError(f"no answer to the {name} read in {RECORDER_TIMEOUT_S} s")
+        except BaseException:
+            job.add_done_callback(partial(self._use_late_answer, use))
+            raise
+        use(job.result())
+
+    @callback
+    def _use_late_answer[T](self, use: Callable[[T], None], job: asyncio.Future[T]) -> None:
+        """Nobody waits for this answer any more: replan with it, if there is one."""
+        if job.cancelled() or job.exception() is not None or self._shutdown_requested:
+            return
+        use(job.result())
+        self._handle_source_change(None)
+
     async def _async_fit_solar(self) -> None:
         """Read two daily sensors once at setup and on the daily baseline refresh."""
         data = self.config_entry.data
@@ -1001,25 +1098,31 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 rows(reference), rows(production), end.tzinfo, end.date(), days
             )
 
-        try:
-            from homeassistant.components.recorder import get_instance
+        def use(result: solar_source.SolarFit) -> None:
+            self.solar_fit = result
 
-            self.solar_fit = await get_instance(self.hass).async_add_executor_job(fit)
+        try:
+            await self._async_read_recorder("solar", fit, use)
         except Exception:
             # Missing history must never prevent a price-based plan.
             _LOGGER.debug("Could not read solar production history", exc_info=True)
 
     async def async_refresh_baseline(self) -> None:
+        """Rebuild what is learned from history: the solar factor and the baseline.
+
+        At the same time, so a stalled database delays the start only once.
+        """
+        await asyncio.gather(self._async_fit_solar(), self._async_profile_consumption())
+
+    async def _async_profile_consumption(self) -> None:
         """Rebuild the hour-of-day baseline from the consumption sensor's stats.
 
         Best-effort: silently keeps the flat baseline if the recorder isn't
         available or the sensor has no statistics yet.
         """
-        await self._async_fit_solar()
         if not self._baseline_entity:
             return
         try:
-            from homeassistant.components.recorder import get_instance
             from homeassistant.components.recorder.statistics import (
                 statistics_during_period,
             )
@@ -1028,19 +1131,24 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         end = dt_util.utcnow()
         start = end - timedelta(days=7)
         try:
-            stats = await get_instance(self.hass).async_add_executor_job(
-                statistics_during_period,
-                self.hass,
-                start,
-                end,
-                {self._baseline_entity},
-                "hour",
-                None,
-                {"mean"},
+            await self._async_read_recorder(
+                "baseline",
+                partial(
+                    statistics_during_period,
+                    self.hass,
+                    start,
+                    end,
+                    {self._baseline_entity},
+                    "hour",
+                    None,
+                    {"mean"},
+                ),
+                self._use_consumption,
             )
         except Exception as err:  # noqa: BLE001 - recorder may be unavailable
             _LOGGER.debug("Baseline statistics unavailable: %s", err)
-            return
+
+    def _use_consumption(self, stats: dict) -> None:
         samples: list[tuple[int, float]] = []
         for row in stats.get(self._baseline_entity, []):
             mean = row.get("mean")
@@ -1075,24 +1183,56 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
 
     def _delivered_targets(self) -> dict[str, DeliveryTarget]:
         """Always read the day's feedback, even if its live state hasn't restored."""
-        targets = {}
-        for sid in self.config_entry.subentries:
-            cfg = self.load_config(sid)
-            if (
-                cfg.delivered_entity
-                or cfg.is_informational
-                or not (cfg.feedback_entity or cfg.controlled_entity)
-            ):
-                continue
-            fb = self.hass.states.get(cfg.feedback_entity) if cfg.feedback_entity else None
-            targets[sid] = DeliveryTarget(
-                cfg.feedback_entity,
-                cfg.controlled_entity,
-                cfg.feedback_idle_w,
-                fb.attributes.get("unit_of_measurement") if fb else None,
-                _usable(fb.state if fb else None),
-            )
-        return targets
+        return {
+            sid: self._delivery_target(cfg)
+            for sid in self.config_entry.subentries
+            if not (cfg := self.load_config(sid)).delivered_entity
+            and not cfg.is_informational
+            and (cfg.feedback_entity or cfg.controlled_entity)
+        }
+
+    def _delivery_target(self, cfg: LoadConfig) -> DeliveryTarget:
+        fb = self.hass.states.get(cfg.feedback_entity) if cfg.feedback_entity else None
+        return DeliveryTarget(
+            cfg.feedback_entity,
+            cfg.controlled_entity,
+            cfg.feedback_idle_w,
+            fb.attributes.get("unit_of_measurement") if fb else None,
+            _usable(fb.state if fb else None),
+        )
+
+    def _live_minutes(self, cfg: LoadConfig, start: datetime, end: datetime) -> float:
+        """On-time between two instants, as far as the current states confirm it.
+
+        A power sensor samples all the time, so its last change says nothing about
+        how long the element has been drawing: it tells whether, the relay since when.
+        """
+        relay = self.hass.states.get(cfg.controlled_entity) if cfg.controlled_entity else None
+        fb = self.hass.states.get(cfg.feedback_entity) if cfg.feedback_entity else None
+        since = relay.last_changed if relay and relay.state == "on" else None
+        if fb and _usable(fb.state):
+            target = self._delivery_target(cfg)
+            if not _state_on(fb.state, target.threshold_w / power_to_watts(1.0, target.unit)):
+                return 0.0
+            since = since or fb.last_changed
+        if since is None:
+            return 0.0
+        return max(0.0, (end - max(start, since)).total_seconds() / 60)
+
+    def _count_live(self, sid: str, cfg: LoadConfig) -> float:
+        """Today's minutes since the last measurement, as far as the states show them.
+
+        Counted on from pass to pass, so nothing is counted twice and a run that
+        ended in between keeps what an earlier pass saw of it.
+        """
+        now = dt_util.utcnow()
+        midnight = dt_util.as_utc(dt_util.start_of_local_day())
+        minutes, since = self._delivered_live.get(sid, (0.0, midnight))
+        if since < midnight:
+            minutes, since = 0.0, midnight
+        minutes += self._live_minutes(cfg, since, now)
+        self._delivered_live[sid] = (minutes, now)
+        return minutes
 
     async def async_refresh_delivered(self) -> None:
         """Measure local-day delivery, counting confirmed idle time as zero."""
@@ -1101,7 +1241,6 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         if not targets:
             return
         try:
-            from homeassistant.components.recorder import get_instance
             from homeassistant.components.recorder.history import (
                 state_changes_during_period,
             )
@@ -1109,6 +1248,8 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             return
         start = dt_util.as_utc(dt_util.start_of_local_day())
         end = dt_util.utcnow()
+        # What was counted before this instant is in the answer, what comes after isn't.
+        counted = {sid: self._count_live(sid, self.load_config(sid)) for sid in targets}
 
         # Reuse the same history query across midnight. A one-shot request
         # has a fixed origin independent of the daily target's reset.
@@ -1146,8 +1287,8 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     )[0]
             return daily, delivered
 
-        try:
-            readings, measured = await get_instance(self.hass).async_add_executor_job(_measure)
+        def _use(answer) -> None:
+            readings, measured = answer
             for sid, minutes in measured.items():
                 rt = self.runtime.get(sid)
                 request = pending[sid]
@@ -1156,19 +1297,32 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                         request, delivered=minutes, measured_until=end.timestamp()
                     )
                     self.save_runtime()
+            day = dt_util.as_local(end).date()
+            if day != dt_util.now().date():
+                return  # too late: the count has started from zero again
             self._delivered_today = {sid: value for sid, (value, _, _) in readings.items()}
             self._delivery_status.update(
                 {sid: (source, provisional) for sid, (_, source, provisional) in readings.items()}
             )
             if epoch == self._feedback_epoch:
                 self._delivered_at = end
-            self._delivered_day = dt_util.as_local(end).date()
+            self._delivered_day = day
+            for sid, before in counted.items():
+                minutes, until = self._delivered_live[sid]
+                self._delivered_live[sid] = (max(0.0, minutes - before), until)
+
+        try:
+            await self._async_read_recorder("delivery", _measure, _use)
+            self._clear_source_error("Recorder")
         except Exception as err:  # noqa: BLE001 - recorder may be unavailable
+            if isinstance(err, TimeoutError):
+                self._note_source_error("Recorder", err)
             for sid in targets:
                 self._delivery_status[sid] = (
                     "last_known" if sid in self._delivered_today else "unavailable",
                     True,
                 )
+                self._count_live(sid, self.load_config(sid))
             _LOGGER.debug("Delivered-today measurement unavailable: %s", err)
 
     def _scheduled_live_delivery(self, request, cfg, now):
@@ -1181,18 +1335,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         start = max(request.created, datetime.fromtimestamp(request.measured_until, now.tzinfo))
         if end <= start:
             return request
-        relay = self.hass.states.get(cfg.controlled_entity) if cfg.controlled_entity else None
-        fb = self.hass.states.get(cfg.feedback_entity) if cfg.feedback_entity else None
-        target = DeliveryTarget(
-            cfg.feedback_entity,
-            cfg.controlled_entity,
-            cfg.feedback_idle_w,
-            fb.attributes.get("unit_of_measurement") if fb else None,
-            _usable(fb.state if fb else None),
-        )
-        minutes, _, _ = _measure_delivery(
-            [fb] if fb else [], [relay] if relay else [], start, end, target
-        )
+        minutes = self._live_minutes(cfg, start, end)
         return replace(
             request, delivered=request.delivered + minutes, measured_until=end.timestamp()
         )
@@ -1208,10 +1351,12 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         it itself — the on-time of the feedback element (or the controlled entity)
         since local midnight, from the recorder (see ``_measure_delivered``) — so
         no extra sensor is needed. Either way, a load that already ran enough this
-        period shrinks/skips its planned run.
+        period shrinks/skips its planned run. While a measurement is missing, the
+        on-time that the states show is counted on top of the last one.
         """
         if not cfg.delivered_entity:
-            return self._delivered_today.get(subentry_id, 0.0)
+            live, _until = self._delivered_live.get(subentry_id, (0.0, None))
+            return self._delivered_today.get(subentry_id, 0.0) + live
         state = self.hass.states.get(cfg.delivered_entity)
         today = dt_util.as_local(dt_util.utcnow()).date()
         try:
@@ -1225,8 +1370,9 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             if last is not None and last[0] != today:
                 last = None
             self._delivery_status[subentry_id] = ("last_known" if last else "unavailable", True)
-            return last[1] if last else 0.0
+            return (last[1] if last else 0.0) + self._count_live(subentry_id, cfg)
         self._delivery_status[subentry_id] = ("sensor", False)
+        self._delivered_live[subentry_id] = (0.0, dt_util.utcnow())
         unit = str(state.attributes.get("unit_of_measurement", "")).lower()
         if unit in ("h", "hr", "hrs", "hour", "hours"):
             minutes = value * 60.0
@@ -1347,6 +1493,21 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 )
         residual[:] = remaining
 
+    @staticmethod
+    def _run_start(
+        cfg: LoadConfig, plan: LoadPlan, previous: LoadPlan | None, now: datetime
+    ) -> datetime | None:
+        """When the run in progress began, carried from plan to plan."""
+        active = plan.active_period(now)
+        if active is None or cfg.is_informational:
+            return None
+        # A run that is extended at its very end is replanned moments after it.
+        lately = now - timedelta(seconds=60)
+        for run in previous.shown_periods if previous else ():
+            if run.start <= now and run.end >= lately:
+                return min(run.start, active.start)
+        return active.start
+
     def _linked_forecast(self, sid, cfg, plan, now):
         """Check consent and the target link before selecting a planning input."""
         if not cfg.reserve_entity:
@@ -1355,6 +1516,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         if not plan.enabled or not cfg.reserve_active:
             plan.reserve["status"] = "disabled"
             return None
+        # "problem" is set until the forecast proves usable (see _update_reserve_issue).
         if (
             not cfg.policy.valid()
             or not cfg.draw_kw
@@ -1369,13 +1531,20 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             or cfg.deadline
         ):
             plan.reserve["status"] = "unsupported"
+            plan.reserve["problem"] = (
+                "the settings of this load do not fit (it needs a relay it controls alone, "
+                "its power, valid tank limits, and no fixed times or minimum run or off time)"
+            )
             return None
         state = self.hass.states.get(cfg.reserve_entity)
         if not state or not _usable(state.state) or state.attributes.get("restored"):
+            plan.reserve["problem"] = "the sensor is unavailable"
             return None
         target = er.async_get(self.hass).async_get_entity_id("number", DOMAIN, f"{sid}_target")
-        forecast = reserve.parse(state.attributes.get("reserve_forecast"), target, now)
+        data = state.attributes.get("reserve_forecast")
+        forecast = reserve.parse(data, target, now)
         if forecast is None:
+            plan.reserve["problem"] = reserve.problem(data, target, now)
             return None
         if forecast.away and (
             forecast.occupied is None or forecast.occupied > forecast.losses[-1][0]
@@ -1463,8 +1632,13 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             slots = base_slots
             params = None
             forecast = self._linked_forecast(subentry_id, cfg, plan, now_utc)
+            self._update_reserve_issue(subentry_id, cfg, plan, now_utc)
             rat: PlanRationale | None = None
             previous = (self.data or {}).get(subentry_id)
+            # The tank planner has a boost in its plan. Holding on to that would go
+            # on heating after the boost was cancelled, even during this very pass.
+            boosting = rt.boost_until is not None and now_utc < rt.boost_until
+            current = previous.ordinary if previous and not boosting else []
             request = rt.scheduled
             committed = None
             if (
@@ -1584,18 +1758,21 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     # Keep time-expanded searches off the event loop.
                     if forecast:
                         periods, info = await self.hass.async_add_executor_job(
-                            reserve.evaluate,
-                            forecast,
-                            slots,
-                            params,
-                            cfg.policy,
-                            now_utc,
-                            rt.boost_until,
+                            partial(
+                                reserve.evaluate,
+                                forecast,
+                                slots,
+                                params,
+                                cfg.policy,
+                                now_utc,
+                                rt.boost_until,
+                                previous=current,
+                            )
                         )
                         plan.reserve = {**(plan.reserve or {}), **info}
                     else:
                         periods = await self.hass.async_add_executor_job(
-                            engine.compute_plan, slots, params
+                            engine.replan, current, slots, params
                         )
                     if subentry_id not in self.config_entry.subentries:
                         continue
@@ -1603,7 +1780,8 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                         periods = []
                         plan.enabled = False
                 else:
-                    periods = engine.compute_plan(slots, params)
+                    periods = engine.replan(current, slots, params)
+                plan.ordinary = [] if boosting else periods
                 if (
                     cfg.mode is engine.ScheduleMode.NON_SEQUENTIAL
                     and (
@@ -1708,6 +1886,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 if periods:
                     self._consume_excess(residual, periods, cfg.draw_kw)
             plan.periods = periods
+            plan.run_start = self._run_start(cfg, plan, previous, now_utc)
             measured_at = None
             if (
                 rt.enabled
@@ -1716,7 +1895,14 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
             ):
                 measured_at = now_utc if cfg.delivered_entity else self._delivered_at
             plan.daily_progress = rationale.daily_progress(
-                periods, now, measured_at, plan.remaining_minutes, plan.min_service_remaining
+                periods,
+                # A suggestion for "now" began with this quarter and counts in full.
+                min(now, periods[0].start.astimezone(now.tzinfo))
+                if cfg.is_informational and periods
+                else now,
+                measured_at,
+                plan.remaining_minutes,
+                plan.min_service_remaining,
             )
             plan.scheduled_minutes = sum(p.minutes for p in periods)
             total = 0.0

@@ -9,9 +9,10 @@ needs in one entity.
 from __future__ import annotations
 
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import (
@@ -28,17 +29,74 @@ from .entity import LoadSchedulerEntity
 from .rationale import PlanRationale
 from .units import power_to_watts
 
+# Every write is a row in the recorder, and a plan has numbers that move all the
+# time. Those are written this often at most, unless there is real news. A little
+# under five minutes, so the regular replan that is due never comes too early.
+PROGRESS_EVERY = timedelta(minutes=4, seconds=30)
+_PROGRESS = frozenset(
+    {
+        "delivered_minutes",
+        "remaining_minutes",
+        "min_service_remaining",
+        "scheduled_minutes",
+        "est_cost",
+        "daily_progress",
+        "periods",
+        "rationale",
+        "reserve",
+        "scheduled_boost",
+    }
+)
 
-def _rationale_attr(r: PlanRationale | None) -> dict | None:
-    """Serialise the plan rationale into JSON-friendly attribute values."""
+
+def _headline(attributes: dict) -> dict:
+    """The part of the attributes that a reader has to see at once."""
+    rationale = attributes.get("rationale") or {}
+    reserve = attributes.get("reserve") or {}
+    progress = attributes.get("daily_progress") or {}
+    request = attributes.get("scheduled_boost") or {}
+    return {
+        **{key: value for key, value in attributes.items() if key not in _PROGRESS},
+        "periods": [
+            (period["start"], period["end"], period["source"])
+            for period in attributes.get("periods", ())
+        ],
+        "request": (
+            *(
+                request.get(key)
+                for key in ("status", "deadline", "minutes", "charge_pct", "override_cap")
+            ),
+            # Without the starts: that of a run in progress is always now.
+            *(period["end"] for period in request.get("periods", ())),
+        ),
+        "why": (
+            rationale.get("skip_reason"),
+            rationale.get("boost"),
+            bool(rationale.get("cap_qualifying_count")),
+        ),
+        "tank": tuple(reserve.get(key) for key in ("status", "reason", "problem")),
+        "short": tuple(
+            (progress.get(key) or 0) >= 0.5 for key in ("target_shortfall", "minimum_shortfall")
+        ),
+    }
+
+
+def _rationale_attr(r: PlanRationale | None, now: datetime) -> dict | None:
+    """Serialise the plan rationale into JSON-friendly attribute values.
+
+    An open window has no start and a rolling one no end: both would only repeat
+    the current time, and change with every replan.
+    """
     if r is None:
         return None
+    opens = r.window_start if r.window_start and r.window_start > now else None
+    ends = r.window_end if not r.window_rolls else None
     return {
         "mode": r.mode,
         "skip_reason": r.skip_reason,
         "scheduled_minutes": round(r.scheduled_minutes, 1),
-        "window_start": (dt_util.as_local(r.window_start).isoformat() if r.window_start else None),
-        "window_end": dt_util.as_local(r.window_end).isoformat() if r.window_end else None,
+        "window_start": dt_util.as_local(opens).isoformat() if opens else None,
+        "window_end": dt_util.as_local(ends).isoformat() if ends else None,
         "candidate_count": r.candidate_count,
         "cap": r.cap,
         "cap_qualifying_count": r.cap_qualifying_count,
@@ -103,6 +161,8 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
         # The (controlled_on, heating) last published, so a feedback power sensor
         # sampling every few seconds only writes when the dot would change.
         self._published_actual: tuple[bool | None, bool | None] | None = None
+        # The headline last written, with the state, and when.
+        self._published: tuple[datetime | None, dict, datetime] | None = None
 
     @property
     def native_value(self) -> datetime | None:
@@ -114,13 +174,19 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
+        """The attributes. Reading them means they are being written."""
+        attributes = self._attributes()
+        self._published_actual = (attributes.get("active"), attributes.get("heating"))
+        self._published = (self.native_value, _headline(attributes), dt_util.utcnow())
+        return attributes
+
+    def _attributes(self) -> dict:
         plan = self._plan
         if not plan:
             return {}
         now = dt_util.utcnow()
         active = plan.active_period(now)
         controlled_on, heating = self._actual_state()
-        self._published_actual = (controlled_on, heating)
         if self._static_attrs is None:
             self._static_attrs = self._serialize_static(plan)
         static = self._static_attrs
@@ -188,7 +254,8 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
             "scheduled_boost_supported": scheduled.supported(cfg),
             "periods": [
                 {
-                    "start": dt_util.as_local(p.start).isoformat(),
+                    # A run in progress: its real start, but the cost of what is left.
+                    "start": dt_util.as_local(shown.start).isoformat(),
                     "end": dt_util.as_local(p.end).isoformat(),
                     "source": str(p.source),
                     "avg_cost": round(p.avg_cost, 5) if p.avg_cost is not None else None,
@@ -199,9 +266,9 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
                         else {}
                     ),
                 }
-                for p in plan.periods
+                for p, shown in zip(plan.periods, plan.shown_periods, strict=True)
             ],
-            "rationale": _rationale_attr(plan.rationale),
+            "rationale": _rationale_attr(plan.rationale, dt_util.utcnow()),
             "config": {
                 "mode": str(cfg.mode),
                 "target_type": cfg.target_type,
@@ -273,7 +340,27 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
     def _handle_coordinator_update(self) -> None:
         self._static_attrs = None  # new plan: re-serialize once
         self._schedule_next_boundary()
-        super()._handle_coordinator_update()
+        if self._has_news():
+            super()._handle_coordinator_update()
+
+    def _has_news(self) -> bool:
+        """Whether this plan says something new, or its progress is due."""
+        shown = self.hass.states.get(self.entity_id)
+        if self._published is None or not self.available:
+            return True
+        if shown is None or shown.state == STATE_UNAVAILABLE:
+            return True
+        state, headline, at = self._published
+        return (
+            dt_util.utcnow() - at >= PROGRESS_EVERY
+            or self.native_value != state
+            or _headline(self._attributes()) != headline
+        )
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Nothing here depends on the entity_id; without this Core re-adds the entity."""
+        super().async_entity_id_changed(old_entity_id)
 
     # ── boundary-accurate updates ────────────────────────────────────────────
     # `running`, the next start (state) and `current_period_end` flip at each

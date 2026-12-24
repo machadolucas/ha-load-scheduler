@@ -53,6 +53,9 @@ const DELIVERY_LABEL = {
   unavailable: "Source unavailable",
 };
 // Inline power glyph for the round on/off toggle (no icon-font dependency).
+// Mirrors engine.TAIL_DEADBAND_MINUTES: no quarter is ever bought for less.
+const TAIL_DEADBAND_MIN = 5;
+
 const POWER_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" ' +
   'stroke-linecap="round" aria-hidden="true"><path d="M12 3.5v8"/>' +
@@ -919,14 +922,21 @@ function currentSummary(a, upcoming, advisory) {
     detail = next ? `Next ${fmtRelative(next.start)}` :
       a.rationale?.skip_reason === "all_above_cap" && a.rationale.cap != null && !a.rationale.cap_qualifying_count ? "Above price cap" :
       !a.reserve?.projection?.length && a.rationale?.skip_reason === "already_satisfied" && a.target_minutes > 0 &&
-      a.delivery_source !== "unavailable" && a.remaining_minutes === 0 ?
+      a.delivery_source !== "unavailable" && a.remaining_minutes < TAIL_DEADBAND_MIN ?
         (a.delivery_provisional ? "Target met (provisional)" : "Target met") : "";
   }
   return esc([state, detail].filter(Boolean).join(" · "));
 }
 
+// What is left of a period. The sensor keeps the real start of a run in progress.
+// A suggestion is not a run: it always means the whole cycle.
+function minutesLeft(p, advisory = false) {
+  const start = Date.parse(p.start);
+  return (Date.parse(p.end) - (advisory ? start : Math.max(start, Date.now()))) / 60000;
+}
+
 function periodDetails(p, cfg, sym) {
-  const minutes = (Date.parse(p.end) - Date.parse(p.start)) / 60000;
+  const minutes = minutesLeft(p);
   // Older sensors supply only the average. Never overwrite an explicit null.
   const cost = p.est_cost === undefined && cfg.draw_kw > 0 && Number.isFinite(p.avg_cost)
     ? cfg.draw_kw * minutes / 60 * p.avg_cost : p.est_cost;
@@ -1637,14 +1647,14 @@ class LoadSchedulerCard extends HTMLElement {
         <span class="day">${cardFormat(this._hass, start, "day")}</span>
         <span>${start <= now ? "Now" : cardClock(this._hass, start)}</span><span class="arrow">→</span>
         <span>${cardClock(this._hass, end)}${rollover}</span><span class="tag">${tag}</span>
-        <span class="duration"${extra ? ` title="${marker}"` : ""}>${fmtDuration((end - start) / 60000)}${extra ? `<span class="boost-sr"> · ${marker}</span>` : ""}</span>
+        <span class="duration"${extra ? ` title="${marker}"` : ""}>${fmtDuration(minutesLeft(p, advisory))}${extra ? `<span class="boost-sr"> · ${marker}</span>` : ""}</span>
       </button>${expanded ? periodDetails(p, a.config, sym) : ""}`;
     }).join("");
     const totals = [];
     if (periods.length) {
       // If the card outlives a plan refresh, never include elapsed rows in the displayed total.
       const all = periods.length === a.periods.length;
-      const minutes = periods.reduce((n,p) => n + (Date.parse(p.end) - Date.parse(p.start)) / 60000, 0);
+      const minutes = periods.reduce((n,p) => n + minutesLeft(p, advisory), 0);
       const days = all ? dayTotals(a) : [];
       totals.push(...days);
       if (days.length !== 1) totals.push(`${fmtDuration(minutes)} total`);
@@ -2321,7 +2331,7 @@ function periodsHtml(a, sym) {
   if (!ps.length) return `<div class="periods"><span class="k">No runs scheduled</span></div>`;
   const rows = ps
     .map((p) => {
-      const mins = (new Date(p.end) - new Date(p.start)) / 60000;
+      const mins = minutesLeft(p, a.config?.mode === "informational");
       const cost = Number.isFinite(p.avg_cost) ? ` · ${sym}${p.avg_cost.toFixed(3)}/kWh` : "";
       return `<div>${fmtClock(p.start)} → ${fmtClock(p.end)} · ${fmtDuration(mins)} ${
         SOURCE_ICON[p.source] || ""

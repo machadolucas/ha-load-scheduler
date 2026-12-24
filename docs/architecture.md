@@ -82,6 +82,35 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   are first read — at most the same 15 min — plans carry the error
   `awaiting_price_data`. The actuator leaves loads untouched for that error
   (no failsafe start, no owned run cut), and the price repair waits too.
+- **The current plan stays unless another one is clearly better**
+  (`engine.keep_plan`, `KEEP_PLAN_EUR` = 2 cents, for a small load at most 5 % of
+  its bill). Prices, tank level and needs move a little all the time, and nearly
+  equal options then trade places: the water heater's next start used to move 31
+  times a day. A plan is only kept while it does the same job under today's
+  prices: as many minutes, as many of them before the floor's deadline, no more
+  above the cap, every minute priced. What that gives up is bounded, because it is
+  always measured against the best plan of the moment. Sequential cycles are kept
+  while they lie ahead in full, or have just become due: the relay needs a moment to
+  answer, and a new plan in that moment would switch it on and off again. Loads with
+  `min_run`/`min_off` are planned afresh.
+  Boosts and one-shot goals are never part of the plan that is kept
+  (`LoadPlan.ordinary`), or cancelling one would leave the load running.
+- **Recorder reads are bounded** (`_async_read_recorder`, `RECORDER_TIMEOUT_S` =
+  10 s). Core sets no read timeout for MariaDB, so a stalled database used to hold
+  up every replan and boost for as long as it lasted. An answer that comes later is
+  used when it arrives, followed by a replan: a database that is only slow would
+  otherwise never be heard. A read that hangs can't be stopped, so no second one of
+  the same name starts until it returns. (A reload does start them again. They then
+  wait in the recorder's own pool of four threads.)
+- **While a measurement is missing, the states are counted instead**
+  (`_count_live`, `delivery_source: last_known`): on-time that the relay and the
+  power sensor show is added to the last reading. A reading that stands still would
+  leave the same remainder with every replan, and at a flat price the load would
+  never stop.
+- **A cycle that no longer fits looks at the next window.** With a deadline at
+  noon and a three-hour cycle, nothing can start after 9:00. The planner then
+  searches the next daily window instead of reporting nothing until noon. The open
+  window still comes first for a run in progress, and for a daily minimum that fits.
 - **A period end replans before it acts.** The actuator checks for expired
   periods on every reconcile. Timer and sensor events share a single refresh
   and defer scheduled off commands for the affected loads. Manual stops and
@@ -234,6 +263,14 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   `scheduled_minutes`, `est_cost`); `sensor.<load>_schedule` surfaces these plus a
   flat static `config` summary for the diagnostic card. The bulky `periods` and
   `config` attributes are excluded from the recorder (`_unrecorded_attributes`).
+- **The schedule sensor writes news at once and progress every five minutes.**
+  Every write is a recorder row, even if only unrecorded attributes changed. So
+  nothing in it may repeat the current time: a run in progress keeps its real
+  start (`LoadPlan.shown_periods`; `periods` itself begins at "now" with every
+  replan), an open window has no `window_start` and a rolling one no
+  `window_end`. Numbers that only count (delivered, remaining, costs, tank
+  projection) wait for `PROGRESS_EVERY` unless something in `_headline` changed.
+  Before that, eight loads wrote 16,000 rows a day.
 - **Daily progress** — `daily_progress` splits merged periods at the next
   two local midnights. Subtracting timestamps in UTC accounts for short and
   long days. The target and minimum shortfalls are lower bounds based on
@@ -268,6 +305,16 @@ reported cost uses actual tariffs. Daily minimum and calibration deficits carry
 much larger penalties. Emergency recovery, manual boosts and completion of
 a running quarter are forced. Calibration includes a two-minute allowance for
 thermostat confirmation and only a real observation resets anchor age.
+The next run of the previous plan is followed again first. If the whole plan,
+including the penalties above, is then at most 2 cents worse than the free
+search, it stays. Emergency heat, a full tank and the price limit still apply
+while following, and everything after that run is chosen freely, because days
+further ahead are guesswork.
+
+A forecast that can't be used (`reserve.problem` says why) leaves the load on its
+daily fallback target. That looks like a normal plan, so after
+`RESERVE_GRACE_S` the `reserve_unusable` repair says so.
+
 The coordinator derives local and UTC times from one clock read. Otherwise
 a just-selected period can start microseconds after the instant used to
 identify its quarter. For a timer start, recover the active quarter from

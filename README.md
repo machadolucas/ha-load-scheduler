@@ -55,7 +55,11 @@ exposes simple knobs.
   already ran enough — e.g. on solar, or via a manual/comfort run — is scheduled
   for less or skipped.
 - **Informational mode** — compute and display the cheapest time without
-  actuating anything (e.g. a non-connected dishwasher you start by hand).
+  actuating anything (e.g. a non-connected dishwasher you start by hand). When
+  the cycle no longer fits before the deadline, it shows the next window.
+- **Steady plans** — the current plan stays unless another one saves about two
+  cents, so start times don't jump between nearly equal options. Emergency heat,
+  deadlines and price limits always come first.
 - **Solar arbitration** — value each slot at its *effective cost*: the buy price
   when importing, or the foregone **sell** price when running on predicted solar
   excess; allocate predicted excess across competing loads by priority; and
@@ -172,6 +176,8 @@ matches the schedule sensor's attribute, or is null after cancellation.
   estimate can include relay time while feedback was missing. The hub's
   optional decision history keeps up to 20 changes per load in memory
   until reload or restart. Download integration diagnostics to see them.
+- A repair notice tells you when a tank forecast can't be used, and why. The load
+  then follows its fallback target per day.
 
 ## Planned
 

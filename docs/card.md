@@ -220,6 +220,13 @@ value as missing. A nonempty plan with any unpriced period has a null
 aggregate `est_cost`. The time-based estimate assumes the configured draw
 throughout each period, even when a thermostat might switch the element off.
 
+The sensor's state is the start of the run in progress, or of the next one. While
+a run is in progress its first entry in `periods` keeps the real start, and
+`est_cost` is what the rest of it will cost. Counters such as
+`delivered_minutes` are updated every five minutes. `rationale.window_start` is
+null while the window is open, `rationale.window_end` when it is a horizon that
+moves with the clock.
+
 ## Notes
 
 - Automations can use `load_scheduler.adjust_boost` with a signed `minutes`

@@ -11,6 +11,7 @@ import hashlib
 import logging
 import math
 import pathlib
+from collections.abc import Iterable
 
 import probatio as vol
 from homeassistant.const import ATTR_DEVICE_ID, ATTR_ENTITY_ID
@@ -25,6 +26,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import target as target_helpers
 from homeassistant.util import dt as dt_util
 from homeassistant.util.json import JsonValueType
@@ -37,6 +39,9 @@ from .const import (
     BOOST_MIN_MINUTES,
     DEFAULT_BOOST_MINUTES,
     DOMAIN,
+    ISSUE_PRICE_GAP,
+    ISSUE_PRICE_UNAVAILABLE,
+    LOAD_ISSUES,
     PLATFORMS,
     SERVICE_ADJUST_BOOST,
     SERVICE_BOOST,
@@ -441,8 +446,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntr
             continue
         if coordinator.runtime[sid].driven:
             await async_release_relay(hass, entity, registry_id, (entry.entry_id, sid))
+    _async_delete_load_issues(hass, coordinator.bindings.keys() - entry.subentries.keys())
     await coordinator.async_close()
     return True
+
+
+@callback
+def _async_delete_load_issues(hass: HomeAssistant, subentry_ids: Iterable[str]) -> None:
+    """Remove the repairs of loads that are gone. No later plan would clear them."""
+    for sid in subentry_ids:
+        for issue in LOAD_ISSUES:
+            ir.async_delete_issue(hass, DOMAIN, f"{issue}_{sid}")
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntry) -> None:
@@ -465,3 +479,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntr
             )
     await store.async_remove()
     async_update_relay_conflict_issue(hass)
+    _async_delete_load_issues(hass, entry.subentries)
+    # Another hub that still has one of these raises it again with its next plan.
+    for issue in (ISSUE_PRICE_UNAVAILABLE, ISSUE_PRICE_GAP):
+        ir.async_delete_issue(hass, DOMAIN, issue)

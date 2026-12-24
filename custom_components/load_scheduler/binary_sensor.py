@@ -110,6 +110,11 @@ class LoadRunningBinarySensor(LoadSchedulerEntity, BinarySensorEntity):
         super()._handle_coordinator_update()
 
     @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Nothing here depends on the entity_id; without this Core re-adds the entity."""
+        super().async_entity_id_changed(old_entity_id)
+
+    @callback
     def _controlled_changed(self, _event) -> None:
         self.async_write_ha_state()
 

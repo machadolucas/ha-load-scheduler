@@ -107,6 +107,18 @@ def test_already_satisfied_when_nothing_remains():
     assert r.skip_reason == rat.SKIP_ALREADY_SATISFIED
 
 
+def test_a_leftover_too_small_to_plan_counts_as_done():
+    """Delivery is measured to the second: "3 min left" is a target that was met."""
+    slots = make_slots([0.05, 0.05])
+    for changes in ({}, {"cap": 0.10}, {"cap": 0.01}, {"min_service_minutes": 3.0}):
+        p = params(slots, **{"target_minutes": 3.0, **changes})
+        assert engine.compute_plan(slots, p) == []
+        r = rat.explain(slots, p, [], now=NOW)
+        assert r.skip_reason == rat.SKIP_ALREADY_SATISFIED
+    p = params(slots, target_minutes=5.0, cap=0.01)
+    assert rat.explain(slots, p, [], now=NOW).skip_reason == rat.SKIP_ALL_ABOVE_CAP
+
+
 def test_no_slots_in_window():
     slots = make_slots([0.05, 0.05])
     # A window entirely after the slots.

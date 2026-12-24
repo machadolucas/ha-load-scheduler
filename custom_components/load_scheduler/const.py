@@ -170,6 +170,12 @@ UPDATE_TICK_SECOND = 2
 # loads fall back to their failsafe start. Without it a 10-second dropout at
 # 00:08 switched the water heater on through its 00:00 failsafe for 8 seconds.
 PRICE_DROPOUT_GRACE_S = 15 * 60
+# How long a planning pass waits for one read from the recorder. Core sets no read
+# timeout for MariaDB, so a stalled database held up every replan and every boost.
+RECORDER_TIMEOUT_S = 10
+# How long a tank forecast may be unusable before the repair: the integration that
+# makes it can start later than this one, or reload.
+RESERVE_GRACE_S = 15 * 60
 # Plan error while a freshly started hub has never read prices (HA restart,
 # integration reload): nothing to plan on and no cache yet. For up to
 # PRICE_DROPOUT_GRACE_S the loads are left as they are instead of going to the
@@ -195,6 +201,11 @@ ISSUE_COMPETING_CONTROLLER = "competing_controller"
 # outside every scheduled period and with the integration not owning the run,
 # for longer than the threshold below — so *nothing* will ever switch it off.
 ISSUE_UNOWNED_RUN = "unowned_run"
+# Raised per load (suffixed with the subentry id): its tank forecast can't be used,
+# so it is planned by its fallback target.
+ISSUE_RESERVE_UNUSABLE = "reserve_unusable"
+# Every repair that belongs to one load, to be removed with it.
+LOAD_ISSUES = (ISSUE_COMPETING_CONTROLLER, ISSUE_UNOWNED_RUN, ISSUE_RESERVE_UNUSABLE)
 # Long enough that a real comfort/manual run (a floor-heating evening, a long
 # tank reheat) never trips it, short enough to be noticed the same day. The
 # failure it exists to break was silent for three days.

@@ -51,7 +51,7 @@ from .const import (
     DEFAULT_TEMP_MIN,
     MODE_NON_SEQUENTIAL,
 )
-from .engine import LoadParams, ScheduleMode
+from .engine import QUANTUM_MINUTES, LoadParams, ScheduleMode, _sequential_blocks
 from .reserve import Policy
 from .windows import resolve_window
 
@@ -178,23 +178,6 @@ def build_load_params(
     is how long ago it last switched off (None when on or unknown), so a replan
     keeps ``min_off`` / ``min_separation`` from that stop.
     """
-    if cfg.horizon_hours:
-        # Multi-day: search the next N hours so the engine can defer an expensive
-        # today to a cheaper tomorrow (once tomorrow's real prices are known).
-        # A configured earliest/deadline still applies — the wizard collects all
-        # three, and silently dropping two of them made them look like no-ops.
-        # Added in UTC: N hours of real time, not of wall clock across a DST change.
-        horizon_end = (now.astimezone(UTC) + timedelta(hours=cfg.horizon_hours)).astimezone(
-            now.tzinfo
-        )
-        window = (now, horizon_end)
-        if cfg.earliest is not None or cfg.deadline is not None:
-            daily = resolve_window(now, cfg.earliest, cfg.deadline)
-            start = daily[0].astimezone(UTC)
-            end = min(horizon_end.astimezone(UTC), daily[1].astimezone(UTC))
-            window = (start, max(start, end))
-    else:
-        window = resolve_window(now, cfg.earliest, cfg.deadline)
     # Multi-run sequential: subtracting delivered from the per-run block shrank
     # *every* block, so once run one finished the rest were never planned. The
     # per-run length is passed for every sequential load: it fixes where a cycle
@@ -204,10 +187,29 @@ def build_load_params(
     if cfg.mode is not ScheduleMode.NON_SEQUENTIAL:
         run_minutes = target_minutes
         total = target_minutes * max(1, cfg.runs_per_day)
+    remaining = max(0.0, total - delivered_minutes)
+    floor = max(0.0, cfg.min_service_minutes - delivered_minutes)
+    window = _search_window(cfg, now)
     # Before the window opens (window[0] > now) the run in progress isn't one the
     # plan can continue — its first period can't start now.
-    window = (window[0].astimezone(UTC), window[1].astimezone(UTC))
     running = running_minutes if window[0] <= now.astimezone(UTC) < window[1] else 0.0
+    if run_minutes is not None and cfg.deadline is not None and running <= 0:
+        window = _window_with_room(
+            cfg,
+            now,
+            window,
+            floor,
+            _sequential_blocks(
+                LoadParams(
+                    cfg.mode,
+                    remaining,
+                    window,
+                    min_service_minutes=floor,
+                    runs_per_day=cfg.runs_per_day,
+                    run_minutes=run_minutes,
+                )
+            ),
+        )
     # Measured to the window start: a window opening later is that much further
     # from the stop.
     stopped = None
@@ -216,12 +218,12 @@ def build_load_params(
         stopped = max(0.0, stopped_minutes) + max(0.0, lead)
     return LoadParams(
         mode=cfg.mode,
-        target_minutes=max(0.0, total - delivered_minutes),
+        target_minutes=remaining,
         run_minutes=run_minutes,
         running_minutes=max(0.0, running),
         stopped_minutes=stopped,
         window=window,
-        min_service_minutes=max(0.0, cfg.min_service_minutes - delivered_minutes),
+        min_service_minutes=floor,
         cap=cfg.cap,
         split_cost=cfg.split_cost,
         draw_kw=draw_kw,
@@ -233,12 +235,70 @@ def build_load_params(
         min_run_minutes=cfg.min_run_minutes,
         min_off_minutes=cfg.min_off_minutes,
         min_service_by=_min_service_by(cfg, now, window, delivered_minutes),
+        window_rolls=cfg.deadline is None
+        or (
+            bool(cfg.horizon_hours)
+            and window[1] == now.astimezone(UTC) + timedelta(hours=cfg.horizon_hours or 0)
+        ),
         # A minimum alone also buys quarters. Divert and keep-on alone
         # must stay free to stop mid-quarter.
         finish_quarter_until=(
             finish_quarter_until if total > 0 or cfg.min_service_minutes > 0 else None
         ),
     )
+
+
+def _search_window(
+    cfg: LoadConfig, now: datetime, after: datetime | None = None
+) -> tuple[datetime, datetime]:
+    """Where the load may run, in UTC: the open window, or the first one ``after`` that."""
+    at = after.astimezone(now.tzinfo) if after is not None else now
+    start, end = (t.astimezone(UTC) for t in resolve_window(at, cfg.earliest, cfg.deadline))
+    if cfg.horizon_hours:
+        # Multi-day: search the next N hours so the engine can defer an expensive
+        # today to a cheaper tomorrow (once tomorrow's real prices are known).
+        # A configured earliest/deadline still applies — the wizard collects all
+        # three, and silently dropping two of them made them look like no-ops.
+        # Added in UTC: N hours of real time, not of wall clock across a DST change.
+        horizon_end = now.astimezone(UTC) + timedelta(hours=cfg.horizon_hours)
+        if cfg.earliest is None and cfg.deadline is None:
+            end = horizon_end
+        else:
+            end = max(start, min(horizon_end, end))
+    if cfg.is_informational and start <= now.astimezone(UTC):
+        # Nothing drives this load, so a suggestion to start "now" moved with every
+        # replan. The quarter in progress is as exact as the prices are.
+        opened = resolve_window(at, cfg.earliest, cfg.deadline, clamp_to_now=False)[0]
+        quarter = start - timedelta(
+            minutes=start.minute % QUANTUM_MINUTES,
+            seconds=start.second,
+            microseconds=start.microsecond,
+        )
+        start = quarter if cfg.earliest is None else max(quarter, opened.astimezone(UTC))
+    return start, end
+
+
+def _window_with_room(
+    cfg: LoadConfig,
+    now: datetime,
+    window: tuple[datetime, datetime],
+    floor: float,
+    cycles: list[float],
+) -> tuple[datetime, datetime]:
+    """The next window, once nothing the planner could place fits in the rest of this one.
+
+    A dishwasher that may run from 16:00 to 12:00 had no suggestion at all from
+    the last possible start until noon, although the next evening was known. As
+    long as the daily minimum still fits, the open window has to serve that.
+    """
+    if not cycles:
+        return window
+    shortest = min(cycles) if floor <= 0 else min(*cycles, floor)
+    needed = timedelta(minutes=max(shortest, cfg.min_run_minutes))
+    if window[1] - window[0] >= needed:
+        return window
+    later = _search_window(cfg, now, after=window[1])
+    return later if later[1] - later[0] >= needed else window
 
 
 def _min_service_by(

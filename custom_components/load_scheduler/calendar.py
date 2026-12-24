@@ -50,7 +50,7 @@ class LoadSchedulerCalendar(CoordinatorEntity[LoadSchedulerCoordinator], Calenda
         out: list[CalendarEvent] = []
         for subentry_id, plan in (self.coordinator.data or {}).items():
             name = self.coordinator.load_config(subentry_id).name
-            for p in plan.periods:
+            for p in plan.shown_periods:
                 minutes = scheduled.marked_minutes(plan.scheduled_boost, p)
                 summary = f"{name} (+{minutes:g} min scheduled boost)" if minutes else name
                 out.append(CalendarEvent(start=p.start, end=p.end, summary=summary))
