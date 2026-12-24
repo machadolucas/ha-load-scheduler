@@ -3,7 +3,7 @@
 Working notes for AI agents and future-me. Read this before changing code.
 
 **Status (beta):** all features below are implemented and covered by tests (run
-them — see Dev workflow). The locked dev/HA test environment uses Python 3.14.10 and HA 2026.11.1; HACS runtime minimum remains in hacs.json. GitHub Actions runs lint and tests on
+them — see Dev workflow). GitHub Actions runs lint, type checks and tests on
 pushes and pull requests; hassfest and HACS validation also run daily. See
 `docs/architecture.md` for the module map and data flow.
 
@@ -114,20 +114,28 @@ the low-temp floor is checked before a plan error and latches with hysteresis. F
 
 ## Dev workflow
 
-The `uv.lock` environment is for development and tests only: Python is
-pinned to 3.14.10, and Home Assistant 2026.11.1 is selected by an explicit
-uv override because pytest-homeassistant-custom-component 0.13.375 declares
-HA 2026.10.4. The integration's HACS runtime minimum in `hacs.json` is
-unchanged. Root conftest loads Home Assistant and the plugin only when both
-are installed; otherwise pure tests remain runnable with pytest alone. The
-compatibility shim for the plugin's removed logger helper raises if called.
+The `uv.lock` environment is for development and tests only: Python 3.14.10 and
+Home Assistant 2026.12.3, selected by an explicit uv override because
+pytest-homeassistant-custom-component 0.13.375 pins HA 2026.10.4. Core's own
+SQLAlchemy goes with it, and habluetooth is held at Core's version because the
+plugin doesn't pin it and 10.x breaks every test. Root conftest loads Home
+Assistant and the plugin only when both are installed; otherwise pure tests
+remain runnable with pytest alone. The compatibility shim for the plugin's
+removed logger helper raises if called.
 
 ```bash
-# Full suite targets the installed HA 2026.11.1 / Python 3.14.10:
 uv sync --locked
 uv run pytest
-uv run ruff check . && uv run ruff format --check .
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+tools/test_core.sh 2026.11.0   # another release, or "latest"
 ```
+
+CI also runs the tests on the oldest supported release (`hacs.json`) on every
+push and on the newest one every Monday. A test fails when Core announces in the
+log that something this integration uses will be removed (`no_deprecated_core_use`).
+
+- **Anything that reads the recorder gets a test in `tests/ha/test_recorder.py`**,
+  against a real database. A mocked recorder returns whatever the test expects.
 
 - The pure tests (`test_engine`/`price_source`/`windows`/`baseline`) load their
   module via `importlib`, so they run with only `pytest`. **Keep those modules

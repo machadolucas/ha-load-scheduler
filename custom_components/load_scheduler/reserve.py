@@ -106,7 +106,7 @@ def parse(data, target: str | None, now: datetime) -> Forecast | None:
             _instant(data["occupied_at"]) if data["occupied_at"] is not None else None,
             losses,
         )
-    except (ValueError, KeyError, TypeError, OverflowError, AttributeError):
+    except ValueError, KeyError, TypeError, OverflowError, AttributeError:
         return None
 
 
@@ -167,7 +167,7 @@ def _steps(f, slots, params, now, boost_until):
             cursor,
             until,
             cost,
-            slot.buy if cost is not None else None,
+            slot.buy if slot is not None and cost is not None else None,
             source,
             total - loss,
             forced,
@@ -249,7 +249,7 @@ def _choose(
         goal_here = before_goal and index == checkpoint[0]
         if floor:
             later_minutes -= service_minutes(s)
-        next_paths = {}
+        next_paths: dict[tuple, tuple] = {}
         for (_, was_on, calibrated, _), (score, stored, owed, mask, deficit) in paths.items():
             urgent = occupied and stored <= emergency
             forced = s.forced or urgent
@@ -451,7 +451,7 @@ def evaluate(
             ),
         )
     points = []
-    periods = []
+    periods: list[engine.Period] = []
     low = stored
     shortfall = 0
     for i, s in enumerate(steps):

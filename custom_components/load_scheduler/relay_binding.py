@@ -93,7 +93,7 @@ async def async_release_relay(
             await hass.services.async_call(
                 "homeassistant", "turn_off", {"entity_id": entity}, blocking=True
             )
-        except (HomeAssistantError, TimeoutError):
+        except HomeAssistantError, TimeoutError:
             pass  # The observed state below decides whether to warn.
         if hass.states.is_state(entity, "off"):
             return

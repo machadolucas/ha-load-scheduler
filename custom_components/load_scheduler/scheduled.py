@@ -64,7 +64,7 @@ class Request:
             if request.created.tzinfo and request.deadline.tzinfo:
                 request.validate()
                 return request
-        except (TypeError, ValueError, KeyError, OverflowError):
+        except TypeError, ValueError, KeyError, OverflowError:
             pass
         return None
 
@@ -186,7 +186,7 @@ def _extra(ctx, req):
     paths = {(0, False): (0.0, 0)}
     prev = None
     for i, slot in enumerate(pool):
-        nxt = {}
+        nxt: dict[tuple[int, bool], tuple[float, int]] = {}
         for (used, on), (cost, bits) in paths.items():
             for take in (True, False):
                 n = used + take
@@ -195,7 +195,8 @@ def _extra(ctx, req):
                 total = cost
                 if take:
                     joined = (on and prev == slot.start) or slot.start in ends
-                    total += slot.avg_cost * (p.draw_kw or 1) / 4
+                    price = math.inf if slot.avg_cost is None else slot.avg_cost
+                    total += price * (p.draw_kw or 1) / 4
                     total += penalty * (int(not joined) - int(slot.end in starts))
                 key = (n, take)
                 value = (total, 2 * bits - int(take))

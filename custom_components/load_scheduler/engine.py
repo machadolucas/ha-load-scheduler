@@ -439,13 +439,14 @@ def plan_non_sequential(slots: list[Slot], params: LoadParams) -> list[Period]:
     # quarter. Splitting the quarter at the exact floor minute (the old policy)
     # left its remainder of seconds to pass 2, which never bought it when dearer:
     # a 10-s hole mid-run, and a relay click on each side of it.
+    service_by = params.min_service_by
     for same_day_only in (True, False):
-        if params.min_service_by is None and same_day_only:
+        if service_by is None and same_day_only:
             continue
         for i, (_cost, _start, end, _source) in enumerate(pool):
             if floor_need - acc <= _EPS:
                 break
-            if i in taken or (same_day_only and end > params.min_service_by):
+            if i in taken or (same_day_only and service_by is not None and end > service_by):
                 continue
             take(i)
 
@@ -520,10 +521,10 @@ def _group_quarters(
         # Match the first quarter's scheduling credit to avoid selecting
         # it just because a refresh arrived a few seconds after the boundary.
         credited = QUANTUM_MINUTES if start == params.window[0] else minutes
-        energy_cost = cost * params.draw_kw * credited / 60
+        energy_cost = cost * (params.draw_kw or 0.0) * credited / 60
         adjacent = start == previous
         bit = 1 << (len(pool) - position - 1)
-        next_paths = {}
+        next_paths: dict[tuple[int, bool], tuple] = {}
         for (count, on), score in paths.items():
             if position == len(before) and (
                 count < minimum or (exact_before is not None and count != exact_before)
@@ -631,13 +632,14 @@ class _Grid:
         j = bisect_right(self.start, t) - 1
         if j < 0 or not (self.start[j] + _EPS < t < self.end[j] - _EPS):
             return
-        for col, value in (
+        columns: tuple[tuple[list, object], ...] = (
             (self.start, t),
             (self.end, self.end[j]),
             (self.cost, self.cost[j]),
             (self.src, self.src[j]),
             (self.used, self.used[j]),
-        ):
+        )
+        for col, value in columns:
             col.insert(j + 1, value)
         self.end[j] = t
 

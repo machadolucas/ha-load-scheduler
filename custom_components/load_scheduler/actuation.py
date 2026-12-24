@@ -64,7 +64,15 @@ from datetime import datetime, timedelta
 from typing import NamedTuple
 
 from homeassistant.const import SERVICE_TURN_OFF, SERVICE_TURN_ON
-from homeassistant.core import Context, Event, HomeAssistant, State, callback
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Context,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_state_change_event,
@@ -116,7 +124,7 @@ def _as_float(state) -> float | None:
     try:
         value = float(state.state)
         return value if math.isfinite(value) else None
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -187,7 +195,7 @@ class LoadActuator:
         # otherwise interleave and both act on the same stale state.
         self._reconciling = False
         self._reconcile_again = False
-        self._unsub_boundary = None
+        self._unsub_boundary: CALLBACK_TYPE | None = None
         self._boundary_refresh_pending = False
         self._checked_through: datetime | None = None
         self._unsubs: list = []
@@ -302,8 +310,8 @@ class LoadActuator:
     # ── event handling ───────────────────────────────────────────────────────
 
     @callback
-    def _async_on_event(self, event: Event) -> None:
-        entity_id = event.data.get("entity_id")
+    def _async_on_event(self, event: Event[EventStateChangedData]) -> None:
+        entity_id = event.data["entity_id"]
         self._note_controlled_change(entity_id, event)
         self._evaluate("source change")
         if entity_id == self._coordinator.config_entry.data[CONF_BUY_PRICE_ENTITY]:
@@ -355,7 +363,7 @@ class LoadActuator:
         # ours.
         return commanded == is_on
 
-    def _note_controlled_change(self, entity_id, event: Event) -> None:
+    def _note_controlled_change(self, entity_id: str, event: Event[EventStateChangedData]) -> None:
         """Detect a manual (foreign) change to a controlled entity and react."""
         now = dt_util.utcnow()
         for sid in self._coordinator.config_entry.subentries:
@@ -514,9 +522,9 @@ class LoadActuator:
         # anyway.
         return self._on_since.get(sid) or state.last_changed
 
-    def _run_off_since(self, sid: str, entity_id: str) -> datetime | None:
+    def _run_off_since(self, sid: str, entity_id: str | None) -> datetime | None:
         """When the load last went off (UTC), or None if it isn't off."""
-        state = self._hass.states.get(entity_id)
+        state = self._hass.states.get(entity_id or "")
         if state is None or state.state != "off":
             return None
         # Same fallback as `_run_on_since`: after a restart the gap is measured
@@ -555,7 +563,7 @@ class LoadActuator:
         projected draw, a big on-by-plan load at high priority would block every
         lower-priority load from engaging.
         """
-        state = self._hass.states.get(cfg.controlled_entity)
+        state = self._hass.states.get(cfg.controlled_entity or "")
         return state is not None and state.state == "on"
 
     def _divert_can_start(self, sid: str, cfg: LoadConfig, now: datetime) -> bool:
@@ -864,7 +872,7 @@ class LoadActuator:
             return _Decision(
                 "temperature",
                 True,
-                self._temp_confirm_at.get(cfg.temp_entity)
+                self._temp_confirm_at.get(cfg.temp_entity or "")
                 if sid not in self._floor_active
                 else None,
             )
@@ -987,6 +995,7 @@ class LoadActuator:
         entity_id = cfg.controlled_entity
         if (
             self._closed
+            or entity_id is None
             or self._coordinator.bindings.get(sid, (None, None))[0] != entity_id
             or async_relay_has_conflict(self._hass, entity_id)
         ):

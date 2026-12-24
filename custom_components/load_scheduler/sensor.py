@@ -12,7 +12,7 @@ import math
 from datetime import datetime
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import (
     async_track_point_in_time,
@@ -94,8 +94,8 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
 
     def __init__(self, coordinator, subentry_id, subentry) -> None:
         super().__init__(coordinator, subentry_id, subentry, "schedule")
-        self._unsub_state = None
-        self._unsub_boundary = None
+        self._unsub_state: CALLBACK_TYPE | None = None
+        self._unsub_boundary: CALLBACK_TYPE | None = None
         # The bulky attributes only change with the plan, but the state is also
         # written on every controlled/feedback change and period edge; serialize
         # them once per coordinator update, not on every write.
@@ -134,8 +134,9 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
                 if slot is not None and slot.buy == current_buy
                 else None
             )
+        actuator = self.coordinator.actuator
         return {
-            **self.coordinator.actuator.decision_attributes(self._subentry_id),
+            **(actuator.decision_attributes(self._subentry_id) if actuator else {}),
             "scheduled_boost": plan.scheduled_boost,
             "scheduled_boost_supported": static["scheduled_boost_supported"],
             "scheduled_charge_supported": plan.charge_supported,
@@ -250,7 +251,7 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
                     )
                     if math.isfinite(watts):
                         heating = watts >= cfg.feedback_idle_w
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     if fb.state in ("on", "heating", "off", "idle"):
                         heating = fb.state in ("on", "heating")
         return controlled_on, heating
@@ -310,11 +311,10 @@ class LoadScheduleSensor(LoadSchedulerEntity, SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self.async_on_remove(
-            self.coordinator.actuator.async_listen_decision(
-                self._subentry_id, self.async_write_ha_state
+        if (actuator := self.coordinator.actuator) is not None:
+            self.async_on_remove(
+                actuator.async_listen_decision(self._subentry_id, self.async_write_ha_state)
             )
-        )
         self._schedule_next_boundary()
         cfg = self.coordinator.load_config(self._subentry_id)
         watch = [e for e in (cfg.controlled_entity, cfg.feedback_entity) if e]

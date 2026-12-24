@@ -2,8 +2,8 @@
 
 from datetime import UTC, datetime, timedelta
 
+import probatio as vol
 import pytest
-import voluptuous as vol
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util

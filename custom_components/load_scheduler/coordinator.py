@@ -19,11 +19,11 @@ import heapq
 import logging
 import math
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
-from typing import NamedTuple
+from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING, NamedTuple
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
@@ -76,6 +76,9 @@ from .rationale import PlanRationale
 from .units import power_to_watts
 from .windows import occurrences
 
+if TYPE_CHECKING:
+    from .actuation import LoadActuator
+
 # How often the recorder-backed "delivered today" measurement is recomputed.
 DELIVERED_REFRESH_S = 120
 
@@ -93,7 +96,7 @@ def _state_on(value: str, threshold: float | None) -> bool:
     if threshold is not None:
         try:
             return float(value) >= threshold
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value).lower() in ("on", "heating")
     return str(value).lower() == "on"
 
@@ -107,11 +110,13 @@ class DeliveryTarget(NamedTuple):
 
 
 def _usable(value: str | None) -> bool:
+    if value is None:
+        return False
     if value in ("on", "heating", "off", "idle"):
         return True
     try:
         return math.isfinite(float(value))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return False
 
 
@@ -123,7 +128,7 @@ def _measure_delivery(
     switched = None
     cursor = start
     seconds = 0.0
-    sources = set()
+    sources: set[str] = set()
     incomplete = False
 
     def accumulate(until):
@@ -236,6 +241,8 @@ class LoadPlan:
 class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
     """Compute and hold every load's plan for one hub."""
 
+    config_entry: ConfigEntry
+
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         super().__init__(
             hass,
@@ -262,12 +269,12 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         # delivered_entity but does have a feedback/controlled entity to measure.
         self._delivered_today: dict[str, float] = {}
         self._delivery_status: dict[str, tuple[str, bool]] = {}
-        self._feedback_recheck = None
+        self._feedback_recheck: CALLBACK_TYPE | None = None
         self._feedback_epoch = 0
         self._delivered_at: datetime | None = None
         # Local date the measurement above belongs to: it must not survive
         # midnight, or the first refreshes of a new day plan against yesterday.
-        self._delivered_day = None
+        self._delivered_day: date | None = None
         # Last good reading of each explicit delivered sensor, with its local
         # date, so a brief dropout doesn't re-plan the whole target.
         self._delivered_last: dict[str, tuple[object, float]] = {}
@@ -305,7 +312,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         self.restored_control: dict[str, dict] = {}
         self._init_runtime()
         # Set by __init__.py once the actuator is built (for stop-backoff wiring).
-        self.actuator = None
+        self.actuator: LoadActuator | None = None
 
     def _init_runtime(self) -> None:
         """Seed runtime state from each load subentry's stored config."""
@@ -411,8 +418,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 "registry_id": self.bindings[sid][1],
                 "relay_changed": (
                     relay.last_changed.isoformat()
-                    if self.bindings[sid][0]
-                    and (relay := self.hass.states.get(self.bindings[sid][0]))
+                    if (relay := self.hass.states.get(self.bindings[sid][0] or ""))
                     else ""
                 ),
                 "control": (
@@ -558,7 +564,11 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 "count": str(verdict.count),
                 "scripted": str(verdict.scripted_count),
                 "in_period": str(verdict.in_period_count),
-                "last_change": dt_util.as_local(verdict.last).isoformat(timespec="minutes"),
+                "last_change": (
+                    dt_util.as_local(verdict.last).isoformat(timespec="minutes")
+                    if verdict.last
+                    else ""
+                ),
             },
         )
 
@@ -578,13 +588,12 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         """
         issue_id = f"{ISSUE_UNOWNED_RUN}_{subentry_id}"
         since = self.actuator.unowned_on_since(subentry_id) if self.actuator is not None else None
-        stuck = (
-            cfg.coexist
-            and since is not None
-            and plan.active_period(now_utc) is None
-            and (now_utc - since) >= timedelta(hours=UNOWNED_RUN_HOURS)
-        )
-        if not stuck:
+        if (
+            not cfg.coexist
+            or since is None
+            or plan.active_period(now_utc) is not None
+            or now_utc - since < timedelta(hours=UNOWNED_RUN_HOURS)
+        ):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
             return
         ir.async_create_issue(
@@ -1207,15 +1216,16 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         today = dt_util.as_local(dt_util.utcnow()).date()
         try:
             value = float(state.state) if state is not None else None
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             value = None
-        if value is None or not math.isfinite(value):
+        if state is None or value is None or not math.isfinite(value):
             # A dropout (unavailable/unknown) must not read as "nothing delivered
             # yet" and re-plan the whole target: hold today's last good value.
             last = self._delivered_last.get(subentry_id)
-            valid = last is not None and last[0] == today
-            self._delivery_status[subentry_id] = ("last_known" if valid else "unavailable", True)
-            return last[1] if valid else 0.0
+            if last is not None and last[0] != today:
+                last = None
+            self._delivery_status[subentry_id] = ("last_known" if last else "unavailable", True)
+            return last[1] if last else 0.0
         self._delivery_status[subentry_id] = ("sensor", False)
         unit = str(state.attributes.get("unit_of_measurement", "")).lower()
         if unit in ("h", "hr", "hrs", "hour", "hours"):
@@ -1240,9 +1250,10 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
         # One start per local date, including during a repeated hour. Keep
         # yesterday's occurrence if it is still running across midnight.
         instant = dt_util.as_utc(now)
+        tz = now.tzinfo or dt_util.get_default_time_zone()
         starts = [
             dt_util.as_utc(
-                occurrences(now.date() + timedelta(days=delta), cfg.failsafe_start, now.tzinfo)[0]
+                occurrences(now.date() + timedelta(days=delta), cfg.failsafe_start, tz)[0]
             )
             for delta in (-1, 0, 1)
         ]
@@ -1581,7 +1592,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                             now_utc,
                             rt.boost_until,
                         )
-                        plan.reserve.update(info)
+                        plan.reserve = {**(plan.reserve or {}), **info}
                     else:
                         periods = await self.hass.async_add_executor_job(
                             engine.compute_plan, slots, params
@@ -1628,7 +1639,7 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                     cfg, now, rt.target_minutes, delivered_minutes=delivered, draw_kw=cfg.draw_kw
                 )
                 emergency, info = reserve.evaluate(forecast, [], params, cfg.policy, now_utc)
-                plan.reserve.update(info)
+                plan.reserve = {**(plan.reserve or {}), **info}
                 periods = engine.merge_periods([*periods, *emergency])
                 plan.error = None
             # A manual boost overrides both the price plan and the enable switch.
@@ -1667,8 +1678,8 @@ class LoadSchedulerCoordinator(DataUpdateCoordinator[dict[str, LoadPlan]]):
                 if rt.scheduled == request and rt.enabled == plan.enabled:
                     plan.scheduled_boost = summary
                     if info:
-                        plan.reserve.update(info)
-                    if revised is not periods:
+                        plan.reserve = {**(plan.reserve or {}), **info}
+                    if params is not None and revised is not periods:
                         periods = revised
                         if info and plan.boost_until:
                             periods = self._boost_periods(

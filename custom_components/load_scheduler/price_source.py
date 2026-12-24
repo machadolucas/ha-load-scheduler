@@ -35,6 +35,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite
+from typing import Any
 
 # Attribute name triples: the *previous* day's list, the *today* list and the
 # matching *tomorrow* list. The previous-day list matters because a feed can be
@@ -165,7 +166,7 @@ def detect_format(attributes: dict) -> FormatSpec:
 
 def _forecast_rows(attributes: dict, attr_names: tuple[str | None, ...]) -> list[object]:
     """Combine the usable lists in source order without repeating a list."""
-    rows = []
+    rows: list[object] = []
     for attr in dict.fromkeys(attr_names):
         if attr is not None and isinstance(items := attributes.get(attr), (list, tuple)):
             rows.extend(items)
@@ -209,13 +210,13 @@ def _infer_slot_length(starts: list[datetime], explicit_lengths: list[timedelta]
 _CENT_KEYS = {"price_ct_per_kwh"}
 
 
-def _to_float(value: object) -> float | None:
+def _to_float(value: Any) -> float | None:
     """A finite price as a float, or ``None`` for a missing/invalid value."""
     if value is None or isinstance(value, bool):
         return None
     try:
         price = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     return price if isfinite(price) else None
 
@@ -231,7 +232,7 @@ def _parse_list(items: list[object], spec: FormatSpec) -> list[ForecastSlot]:
             continue
         try:
             start = _parse_dt(item.get(spec.start_key))
-        except (ValueError, OverflowError):
+        except ValueError, OverflowError:
             continue
         starts.add(start)
         if start in parsed:
@@ -240,7 +241,7 @@ def _parse_list(items: list[object], spec: FormatSpec) -> list[ForecastSlot]:
         try:
             raw_end = item.get(spec.end_key) if spec.end_key else None
             end = _parse_dt(raw_end) if raw_end is not None else None
-        except (ValueError, OverflowError):
+        except ValueError, OverflowError:
             continue
         if end is not None and end <= start:
             continue

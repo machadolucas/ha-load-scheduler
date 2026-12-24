@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from custom_components.load_scheduler.const import DOMAIN
+
 
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations):
@@ -22,3 +24,17 @@ def no_startup_grace(monkeypatch):
     from custom_components.load_scheduler.coordinator import LoadSchedulerCoordinator
 
     monkeypatch.setattr(LoadSchedulerCoordinator, "_awaiting_first_prices", lambda self, now: False)
+
+
+@pytest.fixture(autouse=True)
+def no_deprecated_core_use(caplog):
+    """Core announces what it will remove only in the log. Here that fails the test."""
+    yield
+    announced = [
+        message
+        for phase in ("setup", "call")
+        for record in caplog.get_records(phase)
+        if DOMAIN in (message := record.getMessage())
+        and ("will stop working" in message or "deprecated" in message)
+    ]
+    assert not announced, announced

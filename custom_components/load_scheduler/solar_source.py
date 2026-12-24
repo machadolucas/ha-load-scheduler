@@ -17,7 +17,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from math import isfinite
 
@@ -55,7 +55,7 @@ def fit_daily_production(reference, production, tz, today, days) -> SolarFit:
     """Pair completed local dates only. Never carry a reading through a missing day."""
 
     def daily(rows, offset):
-        values = {}
+        values: dict[date, float] = {}
         for state in rows:
             local = state.last_updated.astimezone(tz)
             day = local.date() + timedelta(days=offset)
@@ -74,7 +74,7 @@ def fit_daily_production(reference, production, tz, today, days) -> SolarFit:
                 continue
             try:
                 value = float(state.state)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
             if isfinite(value) and value >= 0:
                 values[day] = value / (1000 if unit == "Wh" else 1)
@@ -138,14 +138,14 @@ def parse_solar(attributes: dict) -> list[SolarPeriod]:
             continue
         try:
             start = _parse_dt(it.get(start_key))
-        except (SolarFormatError, TypeError, ValueError):
+        except SolarFormatError, TypeError, ValueError:
             continue
         value = it.get(power_key)
         power: float | None = None
         if value is not None and not isinstance(value, bool):
             try:
                 estimate = float(value) / divisor
-            except (OverflowError, TypeError, ValueError):
+            except OverflowError, TypeError, ValueError:
                 pass
             else:
                 if isfinite(estimate):
@@ -161,7 +161,9 @@ def parse_solar(attributes: dict) -> list[SolarPeriod]:
         secs = (b - a).total_seconds()
         if secs > 0:
             gaps[secs] = gaps.get(secs, 0) + 1
-    default = timedelta(seconds=max(gaps, key=gaps.get)) if gaps else timedelta(minutes=30)
+    default = (
+        timedelta(seconds=max(gaps, key=lambda secs: gaps[secs])) if gaps else timedelta(minutes=30)
+    )
 
     periods: list[SolarPeriod] = []
     for i, (start, power_kw) in enumerate(parsed):

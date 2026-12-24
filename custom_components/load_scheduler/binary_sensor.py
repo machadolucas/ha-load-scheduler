@@ -8,7 +8,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import (
     async_track_point_in_time,
@@ -50,8 +50,8 @@ class LoadRunningBinarySensor(LoadSchedulerEntity, BinarySensorEntity):
 
     def __init__(self, coordinator, subentry_id, subentry) -> None:
         super().__init__(coordinator, subentry_id, subentry, "running")
-        self._unsub_boundary = None
-        self._unsub_controlled = None
+        self._unsub_boundary: CALLBACK_TYPE | None = None
+        self._unsub_controlled: CALLBACK_TYPE | None = None
 
     @property
     def is_on(self) -> bool | None:

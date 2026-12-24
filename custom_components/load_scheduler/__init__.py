@@ -12,15 +12,22 @@ import logging
 import math
 import pathlib
 
-import voluptuous as vol
+import probatio as vol
 from homeassistant.const import ATTR_DEVICE_ID, ATTR_ENTITY_ID
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import target as target_helpers
 from homeassistant.util import dt as dt_util
+from homeassistant.util.json import JsonValueType
 
 from . import scheduled
 from .actuation import LoadActuator
@@ -234,29 +241,19 @@ def _load_for_device(
     entries rather than assumed, since several hubs may coexist.
     """
     device = dr.async_get(hass).async_get(device_id)
-    subentry_id = (
-        next((ident[1] for ident in device.identifiers if ident[0] == DOMAIN), None)
-        if device is not None
-        else None
-    )
-    if subentry_id is not None:
-        # HA 2026.8+ gives a device exactly one config entry (`config_entry_id`);
-        # reading the old multi-entry `config_entries` set logs a deprecation
-        # warning from 2026.10 and stops working in 2027.10. Cores before 2026.8
-        # (hacs.json still allows 2025.9) only have the set.
-        entry_ids = (
-            [device.config_entry_id]
-            if hasattr(device, "config_entry_id")
-            else device.config_entries
-        )
-        for entry_id in entry_ids:
-            entry = hass.config_entries.async_get_entry(entry_id)
-            if entry is None or entry.domain != DOMAIN or subentry_id not in entry.subentries:
-                continue
-            coordinator = getattr(entry, "runtime_data", None)
-            if coordinator is not None:
-                return coordinator, subentry_id
-    return None
+    if device is None:
+        return None
+    subentry_id = next((ident[1] for ident in device.identifiers if ident[0] == DOMAIN), None)
+    entry = hass.config_entries.async_get_entry(device.config_entry_id or "")
+    if (
+        subentry_id is None
+        or entry is None
+        or entry.domain != DOMAIN
+        or subentry_id not in entry.subentries
+    ):
+        return None
+    coordinator = getattr(entry, "runtime_data", None)
+    return None if coordinator is None else (coordinator, subentry_id)
 
 
 def _resolve_load(hass: HomeAssistant, device_id: str) -> tuple[LoadSchedulerCoordinator, str]:
@@ -331,17 +328,17 @@ async def _async_boost_service(call: ServiceCall) -> None:
         await coordinator.async_boost(subentry_id, run)
 
 
-async def _async_adjust_boost_service(call: ServiceCall) -> dict[str, object]:
+async def _async_adjust_boost_service(call: ServiceCall) -> ServiceResponse:
     """Adjust each targeted active boost by the signed minute delta."""
     return await LoadSchedulerCoordinator.async_adjust_boosts(
         _targeted_loads(call.hass, call), call.data[ATTR_MINUTES]
     )
 
 
-async def _async_cancel_boost_service(call: ServiceCall) -> dict[str, object]:
+async def _async_cancel_boost_service(call: ServiceCall) -> ServiceResponse:
     """Explicitly stop targeted active boosts and report their current ends."""
     updated_at = dt_util.utcnow().isoformat()
-    result: dict[str, str | None] = {}
+    result: dict[str, JsonValueType] = {}
     for coordinator, subentry_id in _targeted_loads(call.hass, call):
         await coordinator.async_stop_boost(subentry_id)
         current_end = coordinator.runtime_for(subentry_id).boost_until
@@ -432,7 +429,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: LoadSchedulerConfigEntr
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     coordinator = entry.runtime_data
-    coordinator.actuator.async_shutdown()
+    if coordinator.actuator is not None:
+        coordinator.actuator.async_shutdown()
     # HA removes subentries before notifying us. Only the outgoing coordinator
     # still knows which relay a removed load actually owned.
     for sid, (entity, registry_id) in list(coordinator.bindings.items()):
