@@ -181,10 +181,9 @@ matches the schedule sensor's attribute, or is null after cancellation.
 
 ## Planned
 
-- HACS default-store submission (brands entry + screenshots).
+- HACS default-store submission.
 
-See [`CLAUDE.md`](CLAUDE.md) and [`docs/`](docs/) for architecture and design
-notes.
+See [architecture](docs/architecture.md) and the [contributor guide](AGENTS.md).
 
 ## Development
 

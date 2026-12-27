@@ -261,8 +261,8 @@ solar entity ─┘ solar_source + baseline → excess ───┤
   math the coordinator would otherwise discard (`delivered_minutes`,
   `remaining_minutes`, `min_service_remaining`, `boost_until`, `solar_enabled`,
   `scheduled_minutes`, `est_cost`); `sensor.<load>_schedule` surfaces these plus a
-  flat static `config` summary for the diagnostic card. The bulky `periods` and
-  `config` attributes are excluded from the recorder (`_unrecorded_attributes`).
+  flat static `config` summary for the diagnostic card. Bulky attributes such as `periods`, `config` and `rationale` are excluded from
+  the recorder (`_unrecorded_attributes`).
 - **The schedule sensor writes news at once and progress every five minutes.**
   Every write is a recorder row, even if only unrecorded attributes changed. So
   nothing in it may repeat the current time: a run in progress keeps its real
